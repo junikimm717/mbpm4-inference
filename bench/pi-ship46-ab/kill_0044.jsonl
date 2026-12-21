@@ -1,0 +1,8 @@
+{"label": "kill_0044", "case": "d4.5k_t0", "temp": 0.0, "prompt_n": 5341, "pp_tps": 463.2, "gen": 512, "tg_tps": 105.2, "draft_n": 382, "accepted": 315, "accept_rate": 0.825, "sha": "594f25c0235b"}
+{"label": "kill_0044", "case": "d4.5k_t1", "temp": 1.0, "prompt_n": 5341, "pp_tps": 619.1, "gen": 512, "tg_tps": 93.4, "draft_n": 592, "accepted": 327, "accept_rate": 0.552, "sha": "cefa50bb373c"}
+{"label": "kill_0044", "case": "d9.0k_t0", "temp": 0.0, "prompt_n": 11321, "pp_tps": 588.2, "gen": 512, "tg_tps": 89.3, "draft_n": 469, "accepted": 297, "accept_rate": 0.633, "sha": "bc663fec83c3"}
+{"label": "kill_0044", "mean_tg_tps": 95.97, "hashes": {"d4.5k_t0": "594f25c0235b", "d9.0k_t0": "bc663fec83c3"}}
+{"label": "kill_0044", "case": "d4.5k_t0", "temp": 0.0, "prompt_n": 5341, "pp_tps": 563.0, "gen": 512, "tg_tps": 104.9, "draft_n": 382, "accepted": 315, "accept_rate": 0.825, "sha": "594f25c0235b"}
+{"label": "kill_0044", "case": "d4.5k_t1", "temp": 1.0, "prompt_n": 5341, "pp_tps": 619.3, "gen": 512, "tg_tps": 93.8, "draft_n": 592, "accepted": 327, "accept_rate": 0.552, "sha": "cefa50bb373c"}
+{"label": "kill_0044", "case": "d9.0k_t0", "temp": 0.0, "prompt_n": 11321, "pp_tps": 583.2, "gen": 512, "tg_tps": 89.6, "draft_n": 469, "accepted": 297, "accept_rate": 0.633, "sha": "bc663fec83c3"}
+{"label": "kill_0044", "mean_tg_tps": 96.1, "hashes": {"d4.5k_t0": "594f25c0235b", "d9.0k_t0": "bc663fec83c3"}}

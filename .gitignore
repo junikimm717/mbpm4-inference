@@ -10,6 +10,8 @@ pi-agent/auth.json
 pi-agent/models-store.json
 pi-agent/sessions/
 bench/**/*.server.log
+bench/**/*.trace
+bench/**/prof_*.log
 server.log
 tools/asm-out/
 tools/third_party/

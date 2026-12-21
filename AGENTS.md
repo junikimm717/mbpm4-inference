@@ -58,21 +58,17 @@ patches/README.md (one row per shipped patch, with kill switches).
   time inside fused packs (the "184 µs router top-k" was really the expert gate/up kernel). Use it for
   attribution only; confirm with end-to-end timings or a knockout (make a kernel return early, time the step).
 
-## Current numbers (2026-12-21, shipped = series 0001–0044 + V2 on-policy distilled AD-IQ2_XS MTP head)
-main_tg_tps ≈ **106.4** (peak **107.0**; 2-round interleaved kill-switch A/B `bench/w4-ship44-ab` for 0043+0044:
-`105.85 → 106.40` [+0.55 tok/s, 2/2 rounds `106.3/106.5` vs `105.8/105.9`], deterministic `T=0` `110.48 → 111.53` [+1.05 tok/s;
-`write@0` `125.0 → 128.1`, `think@0` `104.8 → 106.0`], `edit` `196.9`, 100% bit-identical greedy `f33c97fa964c`;
-prior 3-round V2 MTP A/B `bench/mtp-distill-v2-ab`: `100.70 stock → 102.87 v1 → 105.63 v2`, +4.93 tok/s over stock;
-+18.7% compounded over 0026; real `pi` TUI `bench/mtp-distill-v2-pi/pi-tmux.jsonl`: **82.7 tok/s** over 3,088 tokens, peak 85.0 tok/s).
-V2 distilled MTP head (`models/drafts/distilled/mtp-Qwen4-35B-A3B-AD-IQ2_XS-Q8_0.gguf`, warm-started from V1 and trained via
-`tools/mtp-distill/` on 4× L40S with `K=4` exact full-vocab CE+JSD on 25.73M tokens — 14M pure on-policy `AD-IQ2_XS` rollouts +
-12M off-policy anchor — with exact `top_k=20, top_p=0.95` sampler-matched targets and frozen BF16 `output.weight`) is default in
-`scripts/serve.sh` (`MTP_PATH=...` to override; V1 kept at `...-v1.gguf`).
-Plain decode (no spec) 63.5 tok/s, prefill ~734 tok/s.
-Memory-traffic floor: 8.0 ms per 1-token step, 14.4 ms per 5-token step; measured (GGML_TRACE) ~14.5 ms (1 tok),
-~18.6 ms (2 tok), ~25.4 ms (5 tok); MTP draft 0.94 ms GPU; MTP process() 0.08 ms median; srv_accept 13–14 µs.
-At 5 tokens the routed-expert kernels take ~8 ms and GPU busy is 94.6–94.8% (~95.5% steady state; `tok_embd` set_input
-med 2.0 µs, `ple` med 3.7 µs, `n_splits=1` on both target and MTP graphs).
+## Current numbers (2026-12-21, shipped = series 0001–0046 + V2 on-policy distilled AD-IQ2_XS MTP head)
+Short-ctx `main_tg_tps` ≈ **106.4** (peak **107.0**; `bench/w4-ship44-ab` `105.85 → 106.40`, `T=0` `110.48 → 111.53`,
+`write@0` `128.1`, `edit` `196.9`; `bench/mtp-distill-v2-ab` `100.70 stock → 102.87 v1 → 105.63 v2`, +18.7% over 0026).
+Deep-ctx 4.5K–9K (`bench/pi-ship46-ab`, 2 interleaved rounds, 0045+0046): **`96.04 → 102.65 tok/s`** (+6.61 / +6.9%;
+`4.5K T0` `105.05 → 106.80` bit-identical `594f25c0235b`, `4.5K T1` `93.60 → 96.50`, `9.0K T0` `89.45 → 104.65` via Metal `KV_ROWS`).
+Real `pi` TUI (`bench/pi-opt-pi/pi-tmux.jsonl`, lean `pi-agent/SYSTEM.md` + `--no-context-files`; `PI_LOAD_CONTEXT=1` to
+auto-inject `AGENTS.md`): **85.5 tok/s** over 2,200 tokens (peak **88.9**), Turn-1 `1,023` tok / `2.26 s` TTFT (was `3,973` tok / `9.5 s`, `78.3–82.7 tok/s`).
+V2 distilled MTP head (`models/drafts/distilled/mtp-Qwen4-35B-A3B-AD-IQ2_XS-Q8_0.gguf`, 4× L40S on-policy `K=4` CE+JSD) is
+default in `scripts/serve.sh` (`MTP_PATH=...` to override; V1 kept at `...-v1.gguf`). Plain decode 63.5 tok/s, prefill ~734 tok/s.
+Memory floor: 8.0 ms (1 tok), 14.4 ms (5 tok); measured ~14.5 / 18.6 / 25.4 ms (1/2/5 tok); MTP draft 0.94 ms, `process()` 0.08 ms,
+`srv_accept` 13–14 µs; GPU busy 94.6–94.8% (`tok_embd` med 2.0 µs, `ple` med 3.7 µs, `n_splits=1`).
 
 ## Playbooks (skills/)
 Step-by-step procedures, one folder each with a `SKILL.md` (YAML front matter `name` + `description`, then

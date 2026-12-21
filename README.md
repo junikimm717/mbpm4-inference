@@ -15,8 +15,9 @@ make bench      # reproduce the numbers below
 Everything is pinned in `config.env` (llama.cpp commit, HF repo revisions, quant, context).
 
 **Current speed** (spec-decode server, mean over thinking/prose/code-writing at temp 0 and 1): **~106.4 tok/s**
-(series 0001–0044 + V2 on-policy AD-IQ2_XS-distilled MTP head, peak 107.0; `write@0` 128.1, `think@0` 106.0,
-`prose@0` 100.5); code edits ~195–202 tok/s; real chat in pi **~82.7 tok/s**. For contributors/agents: `AGENTS.md` (rules, layout, how to
+(series 0001–0046 + V2 on-policy AD-IQ2_XS-distilled MTP head, peak 107.0; `write@0` 128.1, `think@0` 106.0,
+`prose@0` 100.5); deep-context 4.5K–9K **~102.7 tok/s** (`9.0K` 104.7 via Metal QSA `KV_ROWS`); code edits ~195–202 tok/s;
+real chat in `pi` **~85.5 tok/s** (peak **88.9**, Turn-1 TTFT **2.3 s** via lean `pi-agent/SYSTEM.md` + `--no-context-files`; set `PI_LOAD_CONTEXT=1` to auto-inject `AGENTS.md`). For contributors/agents: `AGENTS.md` (rules, layout, how to
 measure; CLAUDE.md/GEMINI.md import it), `docs/PERF-NOTES.md` (what was tried, what failed, open leads),
 `skills/` (step-by-step playbooks).
 

@@ -1,0 +1,167 @@
+From 7d01d90b451e7e7d7e6390b40b9c5823725d2b5a Mon Sep 17 00:00:00 2001
+From: Juni Kim <junikimm717@gmail.com>
+Date: Mon, 21 Dec 2026 08:28:25 -0500
+Subject: [PATCH 45/46] llama : decode-only coarse k-pool padding
+ (LLAMA_KPOOL_DECODE_PAD=256) and KV boundary alignment
+
+Pad QSA k-pool n_pool to LLAMA_KPOOL_DECODE_PAD (default 256 pools = 1024 tokens
+for kpool=4, 0 = legacy 64 pools) strictly on decode/verify steps
+(n_tokens <= 8 && n_pool_base > 64) above the order-mode prefix threshold
+(n_pool_ub >= top_k/kpool), clamped to the init_full() reserve bound
+kpool_pad(kpool_n_max()). Prefill (n_tokens > 8), short contexts (<= 64 pools),
+and Qwen4 prefix-mask depths (< 2048 tokens) stay 100% untouched.
+
+Also align llama_kv_cache decode coarse padding (used + 1 / n_max + 1 when
+n_pad > 256) with kpool_pad(used/kpool + 1) so n_kv and n_pool advance on the
+exact same token (2048, 3072, 4096, 5120, ...) instead of creating a wasted
+1-token desync graph bucket at exact multiples of LLAMA_KV_DECODE_PAD.
+
+Kill switches: LLAMA_KPOOL_DECODE_PAD=0 (legacy 64 pools),
+LLAMA_KV_DECODE_PAD=0 (legacy 256-token KV pad).
+---
+ src/llama-kv-cache.cpp          |  8 +++++--
+ src/llama-memory-hybrid-idx.cpp | 38 ++++++++++++++++++++++++++++++---
+ src/llama-memory-hybrid-idx.h   |  3 +++
+ 3 files changed, 44 insertions(+), 5 deletions(-)
+
+diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
+index 14baade..94395ab 100644
+--- a/src/llama-kv-cache.cpp
++++ b/src/llama-kv-cache.cpp
+@@ -1342,8 +1342,11 @@ uint32_t llama_kv_cache::get_n_kv(const slot_info & sinfo, uint32_t n_tokens) co
+         const auto & cells = v_cells[sinfo.strm[s]];
+         const uint32_t used  = cells.used_max_p1();
+         const uint32_t n_pad = (n_pad_decode > n_pad_base && used > n_pad_base) ? n_pad_decode : n_pad_base;
++        // Align decode coarse-pad jumps (used == k*n_pad) with kpool_pad(used/kpool + 1), avoiding a 1-token
++        // desync bucket where n_pool advances one token before n_kv.
++        const uint32_t used_pad = n_pad > n_pad_base ? used + 1 : used;
+ 
+-        result = std::max(std::min(cells.size(), std::max(n_pad, GGML_PAD(used, n_pad))), result);
++        result = std::max(std::min(cells.size(), std::max(n_pad, GGML_PAD(used_pad, n_pad))), result);
+     }
+ 
+     return result;
+@@ -1441,7 +1444,8 @@ uint32_t llama_kv_cache::get_n_kv_rows(const llama_ubatch & ubatch) const {
+     // pad like n_kv so that the graph can be reused
+     // never 0, it means that kv_rows are not used (f.ex. the sequences have no cells yet in a cache that shares the cells of another one)
+     const uint32_t n_pad_cur = (n_pad_decode > n_pad_base && n_max > n_pad_base) ? n_pad_decode : n_pad_base;
+-    return std::min(std::max(n_pad_cur, GGML_PAD(n_max, n_pad_cur)), get_size());
++    const uint32_t n_max_pad = n_pad_cur > n_pad_base ? n_max + 1 : n_max;
++    return std::min(std::max(n_pad_cur, GGML_PAD(n_max_pad, n_pad_cur)), get_size());
+ }
+ 
+ ggml_tensor * llama_kv_cache::get_k(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo) const {
+diff --git a/src/llama-memory-hybrid-idx.cpp b/src/llama-memory-hybrid-idx.cpp
+index 82d8f88..d8bc902 100644
+--- a/src/llama-memory-hybrid-idx.cpp
++++ b/src/llama-memory-hybrid-idx.cpp
+@@ -8,6 +8,7 @@
+ #include <algorithm>
+ #include <cassert>
+ #include <cmath>
++#include <cstdlib>
+ #include <iterator>
+ #include <stdexcept>
+ #include <type_traits>
+@@ -360,12 +361,28 @@ struct llama_memory_hybrid_idx_context::kpool_state {
+ 
+     uint32_t n_pool_real = 0;
+     uint32_t n_pool_ub   = 0; // pools of the ubatch's sequences, the only ones the indexer scores
++    uint32_t n_pool_g    = 64; // graph size of the pool list, coarse-padded during decode
+     uint32_t n_new       = 0;
+     uint32_t n_new_g     = 1; // graph size of the new pool list, stable across decode steps
+ };
+ 
+ namespace {
+ 
++uint32_t llama_kpool_decode_pad() {
++    static const uint32_t pad = []() -> uint32_t {
++        const char * val = std::getenv("LLAMA_KPOOL_DECODE_PAD");
++        if (!val || !*val) {
++            return 256u;
++        }
++        const int p = std::atoi(val);
++        if (p <= 0) {
++            return 0u;
++        }
++        return (uint32_t) GGML_PAD((uint32_t) p, 64u);
++    }();
++    return pad;
++}
++
+ // The last padded pool is always unused.
+ uint32_t kpool_pad(uint32_t n_pool) {
+     return std::max<uint32_t>(64u, GGML_PAD(n_pool + 1, 64u));
+@@ -557,6 +574,7 @@ llama_memory_hybrid_idx_context::llama_memory_hybrid_idx_context(llama_memory_hy
+         auto st = kpool_build_sizes();
+         st.n_pool_real = std::max(st.n_pool_real, mem->kpool_n_max());
+         st.n_pool_ub   = st.n_pool_real;
++        st.n_pool_g    = kpool_pad(st.n_pool_ub);
+         st.n_new   = st.n_pool_real;
+         st.n_new_g = std::max(st.n_new, 1u);
+         kpool_st = std::make_unique<kpool_state>(std::move(st));
+@@ -647,7 +665,8 @@ uint64_t llama_memory_hybrid_idx_context::get_graph_cache_key() const {
+     uint64_t k = llama_memory_hybrid_context::get_graph_cache_key();
+     if (kpool_track() && kpool_st != nullptr && i_kpool == i_cur) {
+         const uint32_t n_pool = get_n_kpool();
+-        if (n_pool > 512u) {
++        const uint32_t n_prefix_max = mem->get_kpool_by_order() ? mem->get_kpool_top_k() / mem->get_kpool() : 0u;
++        if (n_pool > n_prefix_max) {
+             k ^= (uint64_t) n_pool << 44;
+         }
+     }
+@@ -816,6 +835,19 @@ void llama_memory_hybrid_idx_context::kpool_build_state(const llama_ubatch & uba
+     const uint32_t n_pool_max = mem->kpool_n_max();
+     const uint32_t bound = ubatch.n_tokens/kpool + ubatch.n_seqs_unq;
+     st.n_new_g = std::max({st.n_new, 1u, std::min({bound, kpool_pad(st.n_pool_real) - 1, n_pool_max})});
++
++    // Decode-only coarse k-pool padding (LLAMA_KPOOL_DECODE_PAD, default 256 pools = 1024 tokens for kpool=4,
++    // 0 = legacy 64 pools): keeps n_pool in lockstep with LLAMA_KV_DECODE_PAD during decode while leaving
++    // prefill (n_tokens > 8), short contexts (<= 64 pools), and order-mode prefix ranges (< top_k/kpool) untouched.
++    const uint32_t n_pool_base  = kpool_pad(st.n_pool_ub);
++    const uint32_t n_pad_decode = (ubatch.n_tokens > 0 && ubatch.n_tokens <= 8) ? llama_kpool_decode_pad() : 0u;
++    const uint32_t n_prefix_max = mem->get_kpool_by_order() ? mem->get_kpool_top_k() / kpool : 0u;
++    if (n_pad_decode > 64u && n_pool_base > 64u && (n_prefix_max == 0u || st.n_pool_ub >= n_prefix_max)) {
++        const uint32_t n_pool_cap = kpool_pad(std::max(st.n_pool_ub, n_pool_max));
++        st.n_pool_g = std::min(GGML_PAD(st.n_pool_ub + 1, n_pad_decode), n_pool_cap);
++    } else {
++        st.n_pool_g = n_pool_base;
++    }
+ }
+ 
+ const llama_memory_hybrid_idx_context::kpool_state & llama_memory_hybrid_idx_context::kpool_cur() const {
+@@ -825,7 +857,7 @@ const llama_memory_hybrid_idx_context::kpool_state & llama_memory_hybrid_idx_con
+ }
+ 
+ uint32_t llama_memory_hybrid_idx_context::get_n_kpool() const {
+-    return kpool_pad(kpool_cur().n_pool_ub);
++    return kpool_cur().n_pool_g;
+ }
+ 
+ void llama_memory_hybrid_idx_context::set_input_kpool_prefix_mask(ggml_tensor * mask, const llama_ubatch * ubatch) const {
+@@ -899,7 +931,7 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells,
+ 
+     GGML_ASSERT(st.is_new.size() == st.n_pool_real);
+     if (fill_sel) {
+-        GGML_ASSERT(n_pool == kpool_pad(st.n_pool_ub));
++        GGML_ASSERT(n_pool == st.n_pool_g);
+         GGML_ASSERT(pool_mask->ne[0] == (int64_t) n_pool && pool_mask->ne[1] == (int64_t) n_tokens);
+         GGML_ASSERT(tail_idxs->ne[0] == (int64_t) kpool - 1 && tail_idxs->ne[1] == (int64_t) n_tokens);
+         GGML_ASSERT(pool_idxs->ne[0] == (int64_t) kpool && pool_idxs->ne[1] == (int64_t) n_pool);
+diff --git a/src/llama-memory-hybrid-idx.h b/src/llama-memory-hybrid-idx.h
+index 08b61be..7ce3dd0 100644
+--- a/src/llama-memory-hybrid-idx.h
++++ b/src/llama-memory-hybrid-idx.h
+@@ -85,6 +85,9 @@ public:
+     // Whether pools are kpool consecutive cells in sequence order (qwen4exp) instead of kpool consecutive positions.
+     bool get_kpool_by_order() const { return hparams_idx.indexer_kpool_by_order; }
+ 
++    // The model's indexer top-k token budget.
++    uint32_t get_kpool_top_k() const { return hparams_idx.indexer_top_k; }
++
+     // Which cells of a sequence make up which pool of kpool consecutive positions (or cells, in order mode).
+     // It is kept here because it outlives the batch: pools are fixed by the positions relative to the
+     // sequence's first one, so a ubatch only ever appends to it. A sequence edit drops it from the stale
+-- 
+2.50.1 (Apple Git-155)
+

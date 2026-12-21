@@ -1,0 +1,8 @@
+{"label": "pi_qsa_C", "case": "d4.5k_t0", "temp": 0.0, "prompt_n": 5341, "pp_tps": 518.5, "gen": 512, "tg_tps": 104.7, "draft_n": 382, "accepted": 315, "accept_rate": 0.825, "sha": "594f25c0235b"}
+{"label": "pi_qsa_C", "case": "d4.5k_t1", "temp": 1.0, "prompt_n": 5341, "pp_tps": 616.2, "gen": 512, "tg_tps": 93.9, "draft_n": 592, "accepted": 327, "accept_rate": 0.552, "sha": "cefa50bb373c"}
+{"label": "pi_qsa_C", "case": "d9.0k_t0", "temp": 0.0, "prompt_n": 11321, "pp_tps": 568.7, "gen": 512, "tg_tps": 88.9, "draft_n": 469, "accepted": 297, "accept_rate": 0.633, "sha": "bc663fec83c3"}
+{"label": "pi_qsa_C", "mean_tg_tps": 95.83, "hashes": {"d4.5k_t0": "594f25c0235b", "d9.0k_t0": "bc663fec83c3"}}
+{"label": "pi_qsa_C", "case": "d4.5k_t0", "temp": 0.0, "prompt_n": 5341, "pp_tps": 563.9, "gen": 512, "tg_tps": 104.8, "draft_n": 382, "accepted": 315, "accept_rate": 0.825, "sha": "594f25c0235b"}
+{"label": "pi_qsa_C", "case": "d4.5k_t1", "temp": 1.0, "prompt_n": 5341, "pp_tps": 618.1, "gen": 512, "tg_tps": 94.3, "draft_n": 592, "accepted": 327, "accept_rate": 0.552, "sha": "cefa50bb373c"}
+{"label": "pi_qsa_C", "case": "d9.0k_t0", "temp": 0.0, "prompt_n": 11321, "pp_tps": 592.6, "gen": 512, "tg_tps": 88.7, "draft_n": 469, "accepted": 297, "accept_rate": 0.633, "sha": "bc663fec83c3"}
+{"label": "pi_qsa_C", "mean_tg_tps": 95.93, "hashes": {"d4.5k_t0": "594f25c0235b", "d9.0k_t0": "bc663fec83c3"}}

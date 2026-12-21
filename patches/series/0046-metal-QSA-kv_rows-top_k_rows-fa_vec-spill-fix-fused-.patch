@@ -1,0 +1,1733 @@
+From 863c16d0bca2c13f5f14cf8d9e9cc5a70c21f150 Mon Sep 17 00:00:00 2001
+From: Juni Kim <junikimm717@gmail.com>
+Date: Mon, 21 Dec 2026 08:40:09 -0500
+Subject: [PATCH] metal : QSA kv_rows (top_k_rows), fa_vec spill fix, fused
+ indexer gather, reg top_k
+
+- Implement ggml_internal_top_k_rows (GGML_OP_CUSTOM) on Metal (ungrouped bitonic sort
+  and grouped bit-packed shmem rows_of up to >100K ctx, plus device fallback) and fuse
+  adjacent I32+F16/F32 pairs (GGML_METAL_TOP_K_ROWS, GGML_METAL_FUSE_TOP_K_ROWS).
+  Unlocks LLM_FUSED_OP_FLASH_ATTN_KV_ROWS on Metal for Qwen4 QSA.
+- Eliminate dynamically-indexed mqk[Q][C/NE] spills in fa_vec_common.metal (q1_ne2 32B->0B,
+  q4_ne1 528B->0B, q2_ne2 336B->32B), defer kv_rows spidx load past -INF block skip,
+  fix has_rows large-batch nwg=1/extra_tmp, and enable single-seq decode grouping
+  (LLAMA_KV_ROWS_DECODE_GROUP, GGML_METAL_FA_VEC_ROWS_Q4).
+- Fuse GET_ROWS (pooled keys) + [FILL weights] + LIGHTNING_INDEXER for direct F16 indexed
+  reads (GGML_METAL_FUSE_INDEXER_GATHER, bit-identical).
+- Add register-cached medium-row radix top-k kernel_top_k_f32_i32_reg for ncols <= 4096
+  (GGML_METAL_TOP_K_REG, 1x device load instead of 6x, 0 spills).
+---
+ ggml/src/ggml-metal/ggml-metal-device.cpp     |  66 +++-
+ ggml/src/ggml-metal/ggml-metal-device.h       |   4 +-
+ ggml/src/ggml-metal/ggml-metal-device.m       |  21 ++
+ ggml/src/ggml-metal/ggml-metal-fusion.cpp     | 180 ++++++++++-
+ ggml/src/ggml-metal/ggml-metal-fusion.h       |   2 +
+ ggml/src/ggml-metal/ggml-metal-impl.h         |  36 +++
+ ggml/src/ggml-metal/ggml-metal-ops.cpp        | 296 +++++++++++++++--
+ ggml/src/ggml-metal/ggml-metal-ops.h          |   2 +
+ ggml/src/ggml-metal/ggml-metal.cpp            |   4 +
+ ggml/src/ggml-metal/kernels/argsort.metal     | 177 ++++++++++
+ ggml/src/ggml-metal/kernels/fa_aux.metal      |  24 +-
+ .../ggml-metal/kernels/fa_vec_common.metal    | 103 +++---
+ ggml/src/ggml-metal/kernels/misc.metal        | 302 ++++++++++++++++++
+ src/models/qwen4exp.cpp                       |  31 +-
+ 14 files changed, 1161 insertions(+), 87 deletions(-)
+
+diff --git a/ggml/src/ggml-metal/ggml-metal-device.cpp b/ggml/src/ggml-metal/ggml-metal-device.cpp
+index 7ddde81..1a723f3 100644
+--- a/ggml/src/ggml-metal/ggml-metal-device.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-device.cpp
+@@ -498,7 +498,10 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_soft_max(ggml_me
+ 
+ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_lightning_indexer(
+         ggml_metal_library_t lib,
+-        const ggml_tensor * op) {
++        const ggml_tensor * op,
++        ggml_type k_type,
++        bool indexed,
++        bool const_w) {
+     GGML_ASSERT(op->op == GGML_OP_LIGHTNING_INDEXER);
+ 
+     char base[256];
+@@ -506,14 +509,52 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_lightning_indexe
+ 
+     const int16_t nh = op->src[0]->ne[1];
+ 
+-    snprintf(base, 256, "kernel_lightning_indexer_%s", ggml_type_name(op->src[1]->type));
+-    snprintf(name, 256, "%s_nh=%d", base, nh);
++    snprintf(base, 256, "kernel_lightning_indexer_%s", ggml_type_name(k_type));
++    snprintf(name, 256, "%s_nh=%d_idx=%d_cw=%d", base, nh, indexed ? 1 : 0, const_w ? 1 : 0);
+ 
+     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
+     if (!res.pipeline) {
+         ggml_metal_cv_t cv = ggml_metal_cv_init();
+ 
+-        ggml_metal_cv_set_int16(cv, nh, FC_LIGHTNING_INDEXER + 0);
++        ggml_metal_cv_set_int16(cv, nh,      FC_LIGHTNING_INDEXER + 0);
++        ggml_metal_cv_set_bool (cv, indexed, FC_LIGHTNING_INDEXER + 1);
++        ggml_metal_cv_set_bool (cv, const_w, FC_LIGHTNING_INDEXER + 2);
++
++        res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
++
++        ggml_metal_cv_free(cv);
++    }
++
++    return res;
++}
++
++ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_top_k_rows(
++        ggml_metal_library_t lib,
++        ggml_type out_type,
++        bool    grouped,
++        bool    has_score,
++        bool    has_blocks,
++        bool    has_extra,
++        bool    both,
++        int32_t bpp) {
++    char base[256];
++    char name[256];
++
++    snprintf(base, 256, "kernel_top_k_rows_%s_%s", grouped ? "gr" : "ug", ggml_type_name(out_type));
++    snprintf(name, 256, "%s_sc=%d_bl=%d_ex=%d_b=%d_bpp=%d",
++            base, has_score ? 1 : 0, has_blocks ? 1 : 0, has_extra ? 1 : 0, both ? 1 : 0, grouped ? bpp : 0);
++
++    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
++    if (!res.pipeline) {
++        ggml_metal_cv_t cv = ggml_metal_cv_init();
++
++        ggml_metal_cv_set_bool (cv, has_score,  FC_TOP_K_ROWS + 0);
++        ggml_metal_cv_set_bool (cv, has_blocks, FC_TOP_K_ROWS + 1);
++        ggml_metal_cv_set_bool (cv, has_extra,  FC_TOP_K_ROWS + 2);
++        ggml_metal_cv_set_bool (cv, both,       FC_TOP_K_ROWS + 3);
++        if (grouped) {
++            ggml_metal_cv_set_int32(cv, bpp, FC_TOP_K_ROWS + 4);
++        }
+ 
+         res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
+ 
+@@ -2000,6 +2041,23 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_top_k_radix(ggml
+     return res;
+ }
+ 
++ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_top_k_radix_reg(ggml_metal_library_t lib, const ggml_tensor * op) {
++    assert(op->op == GGML_OP_TOP_K);
++
++    char base[256];
++    char name[256];
++
++    snprintf(base, 256, "kernel_top_k_%s_%s_reg", ggml_type_name(op->src[0]->type), ggml_type_name(op->type));
++    snprintf(name, 256, "%s", base);
++
++    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
++    if (!res.pipeline) {
++        res = ggml_metal_library_compile_pipeline(lib, base, name, nullptr);
++    }
++
++    return res;
++}
++
+ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_top_k_merge(ggml_metal_library_t lib, const ggml_tensor * op) {
+     assert(op->op == GGML_OP_TOP_K);
+ 
+diff --git a/ggml/src/ggml-metal/ggml-metal-device.h b/ggml/src/ggml-metal/ggml-metal-device.h
+index 479c260..ac527ee 100644
+--- a/ggml/src/ggml-metal/ggml-metal-device.h
++++ b/ggml/src/ggml-metal/ggml-metal-device.h
+@@ -126,8 +126,9 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_cumsum_bl
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_cumsum_add        (ggml_metal_library_t lib, const struct ggml_tensor * op);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_tri               (ggml_metal_library_t lib, const struct ggml_tensor * op);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_soft_max          (ggml_metal_library_t lib, const struct ggml_tensor * op);
+-struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_lightning_indexer (ggml_metal_library_t lib, const struct ggml_tensor * op);
++struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_lightning_indexer (ggml_metal_library_t lib, const struct ggml_tensor * op, enum ggml_type k_type, bool indexed, bool const_w);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_top_k_mask        (ggml_metal_library_t lib, const struct ggml_tensor * op, bool fill, bool has_score, bool has_blocks, bool has_extra, bool vec);
++struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_top_k_rows        (ggml_metal_library_t lib, enum ggml_type out_type, bool grouped, bool has_score, bool has_blocks, bool has_extra, bool both, int32_t bpp);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_dsv4_hc           (ggml_metal_library_t lib, const struct ggml_tensor * op, bool gated);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_hc_post_norm     (ggml_metal_library_t lib);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_hc_pre_up        (ggml_metal_library_t lib, int ni);
+@@ -164,6 +165,7 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_fwht
+ 
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_top_k             (ggml_metal_library_t lib, const struct ggml_tensor * op);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_top_k_radix       (ggml_metal_library_t lib, const struct ggml_tensor * op);
++struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_top_k_radix_reg   (ggml_metal_library_t lib, const struct ggml_tensor * op);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_top_k_merge       (ggml_metal_library_t lib, const struct ggml_tensor * op);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_topk_moe          (ggml_metal_library_t lib, int32_t n_expert, int32_t top_k, bool with_norm, int32_t gating, bool pbias);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_moe_reduce        (ggml_metal_library_t lib, int32_t n_expert_used);
+diff --git a/ggml/src/ggml-metal/ggml-metal-device.m b/ggml/src/ggml-metal/ggml-metal-device.m
+index ebf81e7..2eb4a5d 100644
+--- a/ggml/src/ggml-metal/ggml-metal-device.m
++++ b/ggml/src/ggml-metal/ggml-metal-device.m
+@@ -2026,6 +2026,27 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
+                 (op->src[2] == NULL || op->src[2]->type == GGML_TYPE_F32) &&
+                 (op->src[3] == NULL || op->src[3]->type == GGML_TYPE_I32) &&
+                 (op->src[4] == NULL || op->src[4]->type == GGML_TYPE_I32);
++        case GGML_OP_CUSTOM:
++            {
++                const char * id = ggml_internal_op_id(op);
++                if (id == NULL || strcmp(id, "ggml_internal_top_k_rows") != 0) {
++                    return false;
++                }
++                const char * env = getenv("GGML_METAL_TOP_K_ROWS");
++                if (env != NULL && *env != '\0' && atoi(env) == 0) {
++                    return false;
++                }
++                const int32_t n_group = ggml_get_op_params_i32(op, GGML_INTERNAL_OP_PARAMS + 1);
++                return has_simdgroup_reduction &&
++                    n_group >= 1 && n_group <= 32 &&
++                    (op->type == GGML_TYPE_I32 || op->type == GGML_TYPE_F16 || op->type == GGML_TYPE_F32) &&
++                    op->nb[0] == ggml_type_size(op->type) &&
++                    op->src[0] != NULL && op->src[0]->type == GGML_TYPE_I32 &&
++                    (n_group > 1 || op->src[0]->ne[0] <= 4096) &&
++                    (op->src[1] == NULL || op->src[1]->type == GGML_TYPE_F32) &&
++                    (op->src[2] == NULL || op->src[2]->type == GGML_TYPE_I32) &&
++                    (op->src[3] == NULL || op->src[3]->type == GGML_TYPE_I32);
++            }
+         case GGML_OP_SSM_SCAN:
+             return has_simdgroup_reduction;
+         case GGML_OP_SSM_CONV:
+diff --git a/ggml/src/ggml-metal/ggml-metal-fusion.cpp b/ggml/src/ggml-metal/ggml-metal-fusion.cpp
+index b4b6d15..59fd313 100644
+--- a/ggml/src/ggml-metal/ggml-metal-fusion.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-fusion.cpp
+@@ -2175,6 +2175,177 @@ static const std::vector<ggml_op> ops_gdn_store_norm_4 = {
+     GGML_OP_CPY, GGML_OP_CPY, GGML_OP_CPY, GGML_OP_CPY, GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_UNARY, GGML_OP_MUL };
+ static const std::vector<ggml_op> ops_shexp_gate_add = {
+     GGML_OP_MUL_MAT, GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_ADD };
++static const std::vector<ggml_op> ops_top_k_rows_pair = {
++    GGML_OP_CUSTOM, GGML_OP_CUSTOM };
++static const std::vector<ggml_op> ops_lightning_indexer_gather = {
++    GGML_OP_GET_ROWS, GGML_OP_LIGHTNING_INDEXER };
++static const std::vector<ggml_op> ops_lightning_indexer_gather_fill = {
++    GGML_OP_GET_ROWS, GGML_OP_FILL, GGML_OP_LIGHTNING_INDEXER };
++
++// Two adjacent ggml_internal_top_k_rows nodes (I32 cell list + F16/F32 mask) with identical
++// inputs and op_params -> emit both outputs in a single kernel dispatch.
++static bool ggml_metal_fusion_check_top_k_rows_pair(
++        const ggml_metal_fusion       * fusion,
++        const ggml_tensor * const     * nodes,
++        const ggml_cgraph             * gf,
++        const int                     * node_idxs,
++              int                       idx,
++              ggml_metal_fusion_mode    mode) {
++    GGML_UNUSED(fusion);
++    GGML_UNUSED(gf);
++    GGML_UNUSED(node_idxs);
++    GGML_UNUSED(idx);
++
++    static const bool enabled = [] {
++        const char * env = std::getenv("GGML_METAL_FUSE_TOP_K_ROWS");
++        return env == nullptr || *env == '\0' || std::atoi(env) != 0;
++    }();
++    if (!enabled) {
++        return false;
++    }
++
++    const ggml_tensor * a = nodes[0];
++    const ggml_tensor * b = nodes[1];
++
++    const char * id_a = ggml_internal_op_id(a);
++    const char * id_b = ggml_internal_op_id(b);
++    if (!id_a || !id_b ||
++        std::strcmp(id_a, "ggml_internal_top_k_rows") != 0 ||
++        std::strcmp(id_b, "ggml_internal_top_k_rows") != 0) {
++        return false;
++    }
++
++    const bool a_list = a->type == GGML_TYPE_I32;
++    const bool b_list = b->type == GGML_TYPE_I32;
++    if (a_list == b_list) {
++        return false;
++    }
++
++    const ggml_tensor * t_mask = a_list ? b : a;
++    if (t_mask->type != GGML_TYPE_F16 && t_mask->type != GGML_TYPE_F32) {
++        return false;
++    }
++
++    if (a->nb[0] != ggml_type_size(a->type) || b->nb[0] != ggml_type_size(b->type)) {
++        return false;
++    }
++
++    for (int s = 0; s < 4; ++s) {
++        if (a->src[s] != b->src[s]) {
++            return false;
++        }
++    }
++
++    if (a->ne[0] != b->ne[0] || a->ne[2] != b->ne[2] || a->ne[3] != b->ne[3]) {
++        return false;
++    }
++
++    if (ggml_get_op_params_i32(a, GGML_INTERNAL_OP_PARAMS + 0) != ggml_get_op_params_i32(b, GGML_INTERNAL_OP_PARAMS + 0) ||
++        ggml_get_op_params_i32(a, GGML_INTERNAL_OP_PARAMS + 1) != ggml_get_op_params_i32(b, GGML_INTERNAL_OP_PARAMS + 1)) {
++        return false;
++    }
++
++    if (mode == GGML_METAL_FUSION_FULL && ggml_metal_fusion_overlap(a, b)) {
++        return false;
++    }
++
++    return true;
++}
++
++// GET_ROWS (pooled keys from indexer cache) [+ FILL (const head weights)] + LIGHTNING_INDEXER
++// Reads K rows directly from the cache via the GET_ROWS index tensor (bit-identical for F16/F32/BF16).
++static bool ggml_metal_fusion_check_lightning_indexer_gather(
++        const ggml_metal_fusion       * fusion,
++        const ggml_tensor * const     * nodes,
++        const ggml_cgraph             * gf,
++        const int                     * node_idxs,
++              int                       idx,
++              ggml_metal_fusion_mode    mode) {
++    GGML_UNUSED(mode);
++
++    static const bool enabled = [] {
++        const char * env = std::getenv("GGML_METAL_FUSE_INDEXER_GATHER");
++        return env == nullptr || *env == '\0' || std::atoi(env) != 0;
++    }();
++    if (!enabled) {
++        return false;
++    }
++
++    const bool has_fill = fusion->ops.size() == 3;
++    const ggml_tensor * gr = nodes[0];
++    const ggml_tensor * fl = has_fill ? nodes[1] : nullptr;
++    const ggml_tensor * li = nodes[has_fill ? 2 : 1];
++
++    if (gr->op != GGML_OP_GET_ROWS || li->op != GGML_OP_LIGHTNING_INDEXER) {
++        return false;
++    }
++
++    // li->src[1] must be gr (directly or through a RESHAPE view) with single use
++    const ggml_tensor * k_in = li->src[1];
++    if (k_in == nullptr) {
++        return false;
++    }
++    if (k_in != gr) {
++        if (k_in->op != GGML_OP_RESHAPE || k_in->src[0] != gr) {
++            return false;
++        }
++        // check both gr and the intermediate reshape are single-use
++        if (ggml_node_get_use_count(gf, node_idxs[idx + 0]) != 1) {
++            return false;
++        }
++        int r_idx = -1;
++        for (int i = node_idxs[idx + 0] + 1; i < node_idxs[idx + (has_fill ? 2 : 1)]; ++i) {
++            if (gf->nodes[i] == k_in) {
++                r_idx = i;
++                break;
++            }
++        }
++        if (r_idx < 0 || ggml_node_get_use_count(gf, r_idx) != 1) {
++            return false;
++        }
++    } else if (ggml_node_get_use_count(gf, node_idxs[idx + 0]) != 1) {
++        return false;
++    }
++
++    if (has_fill) {
++        if (fl->op != GGML_OP_FILL || li->src[2] != fl || fl->type != GGML_TYPE_F32) {
++            return false;
++        }
++        if (ggml_node_get_use_count(gf, node_idxs[idx + 1]) != 1) {
++            return false;
++        }
++    }
++
++    const ggml_tensor * k_src  = gr->src[0];
++    const ggml_tensor * k_idxs = gr->src[1];
++    if (k_src == nullptr || k_idxs == nullptr) {
++        return false;
++    }
++
++    // restrict to exact-precision float K types (half->half and float->half are bit-identical)
++    if (k_src->type != GGML_TYPE_F16 && k_src->type != GGML_TYPE_F32) {
++        return false;
++    }
++
++    if (k_src->ne[0] != OP_LIGHTNING_INDEXER_DK ||
++        k_src->ne[2] != 1 || k_src->ne[3] != 1 ||
++        k_src->nb[0] != ggml_type_size(k_src->type)) {
++        return false;
++    }
++
++    if (k_idxs->type != GGML_TYPE_I32 || !ggml_is_contiguous(k_idxs) ||
++        k_idxs->ne[0] != li->src[1]->ne[2] ||
++        k_idxs->ne[1] != 1 || k_idxs->ne[2] != 1 || k_idxs->ne[3] != 1) {
++        return false;
++    }
++
++    // single stream (i_stream == 0) so k_idxs indexes directly into k_src rows
++    if (li->src[0]->ne[3] != 1 || li->src[1]->ne[3] != 1) {
++        return false;
++    }
++
++    return true;
++}
+ 
+ static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
+     { GGML_METAL_FUSION_NORM_MUL,     ops_norm_mul,         {}, false, ggml_metal_fusion_check_norm },
+@@ -2255,6 +2426,9 @@ static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
+     { GGML_METAL_FUSION_GDN_STORE_NORM, ops_gdn_store_norm_3, {},        true, ggml_metal_fusion_check_gdn_store_norm },
+     { GGML_METAL_FUSION_GDN_STORE_NORM, ops_gdn_store_norm_4, {},        true, ggml_metal_fusion_check_gdn_store_norm },
+     { GGML_METAL_FUSION_SHEXP_GATE_ADD, ops_shexp_gate_add,   {},        true, ggml_metal_fusion_check_shexp_gate_add },
++    { GGML_METAL_FUSION_TOP_K_ROWS_PAIR, ops_top_k_rows_pair, {0},       true, ggml_metal_fusion_check_top_k_rows_pair },
++    { GGML_METAL_FUSION_LIGHTNING_INDEXER_GATHER, ops_lightning_indexer_gather,      {}, true, ggml_metal_fusion_check_lightning_indexer_gather },
++    { GGML_METAL_FUSION_LIGHTNING_INDEXER_GATHER, ops_lightning_indexer_gather_fill, {}, true, ggml_metal_fusion_check_lightning_indexer_gather },
+ };
+ 
+ // ---- alloc deps -----------------------------------------------------------
+@@ -2312,7 +2486,7 @@ void ggml_metal_fusion_add_alloc_deps(
+         for (int k = 0; k < (int) idxs.size(); ++k) {
+             const ggml_op op = gf->nodes[idxs[k]]->op;
+             if (op != GGML_OP_UNARY && op != GGML_OP_SCALE && op != GGML_OP_CONCAT && op != GGML_OP_ADD && op != GGML_OP_RMS_NORM &&
+-                op != GGML_OP_CONT && op != GGML_OP_GET_ROWS && op != GGML_OP_CPY && op != GGML_OP_MUL_MAT) {
++                op != GGML_OP_CONT && op != GGML_OP_GET_ROWS && op != GGML_OP_CPY && op != GGML_OP_MUL_MAT && op != GGML_OP_CUSTOM) {
+                 continue;
+             }
+             int n = 1;
+@@ -2322,7 +2496,9 @@ void ggml_metal_fusion_add_alloc_deps(
+                             fusion->id != GGML_METAL_FUSION_GDN_GATE &&
+                             fusion->id != GGML_METAL_FUSION_RMS_NORM_GATE &&
+                             fusion->id != GGML_METAL_FUSION_GDN_CONV_HIST && fusion->id != GGML_METAL_FUSION_GDN_GATE_REP &&
+-                            fusion->id != GGML_METAL_FUSION_GDN_STORE_NORM && fusion->id != GGML_METAL_FUSION_SHEXP_GATE_ADD)) {
++                            fusion->id != GGML_METAL_FUSION_GDN_STORE_NORM && fusion->id != GGML_METAL_FUSION_SHEXP_GATE_ADD &&
++                            fusion->id != GGML_METAL_FUSION_TOP_K_ROWS_PAIR &&
++                            fusion->id != GGML_METAL_FUSION_LIGHTNING_INDEXER_GATHER)) {
+                 continue;
+             }
+             ggml_tensor * last = gf->nodes[idxs[k + n - 1]];
+diff --git a/ggml/src/ggml-metal/ggml-metal-fusion.h b/ggml/src/ggml-metal/ggml-metal-fusion.h
+index 23aad32..6576a90 100644
+--- a/ggml/src/ggml-metal/ggml-metal-fusion.h
++++ b/ggml/src/ggml-metal/ggml-metal-fusion.h
+@@ -56,6 +56,8 @@ typedef enum ggml_metal_fusion_id {
+     GGML_METAL_FUSION_GDN_GATE_REP,   // ADD + SOFTPLUS + MUL + SIGMOID + GATED_DELTA_NET (replay) + CPY, gates written out
+     GGML_METAL_FUSION_GDN_STORE_NORM, // n x CPY + RMS_NORM + MUL + SIGMOID + MUL (pending gdn input stores + gated norm)
+     GGML_METAL_FUSION_SHEXP_GATE_ADD, // MUL_MAT (f32 [K, 1]) + SIGMOID + MUL + ADD (shared expert gate + residual)
++    GGML_METAL_FUSION_TOP_K_ROWS_PAIR, // 2x ggml_internal_top_k_rows (I32 list + F16/F32 mask in one pass)
++    GGML_METAL_FUSION_LIGHTNING_INDEXER_GATHER, // GET_ROWS [+ FILL] + LIGHTNING_INDEXER (direct F16 pooled key gather)
+ } ggml_metal_fusion_id;
+ 
+ struct ggml_metal_fusion; // defined in ggml-metal-fusion.cpp
+diff --git a/ggml/src/ggml-metal/ggml-metal-impl.h b/ggml/src/ggml-metal/ggml-metal-impl.h
+index f16dfe4..d100cfd 100644
+--- a/ggml/src/ggml-metal/ggml-metal-impl.h
++++ b/ggml/src/ggml-metal/ggml-metal-impl.h
+@@ -147,6 +147,7 @@
+ #define FC_GDN_R2                      3100 // gdn layer body fusions, round 2 (3100-3199)
+ #define FC_MUL_MV_Q1_LUT               3300 // LUT-based Q1_0 matmul for B = 1..8
+ #define FC_SHEXP_GATE                  3400 // fused shared-expert gate + sigmoid + mul + add
++#define FC_TOP_K_ROWS                  3500 // ggml_internal_top_k_rows (QSA row lists & masks)
+ 
+ // op-specific constants
+ #define OP_FLASH_ATTN_EXT_NQPSG 8
+@@ -1472,8 +1473,43 @@ typedef struct {
+     uint64_t nbw3;
+     uint64_t nbm1;
+     uint64_t nbm3;
++    float    const_w;
+ } ggml_metal_kargs_lightning_indexer;
+ 
++typedef struct {
++    int32_t  n_res;
++    int32_t  n_kv;
++    int32_t  n_group;
++    int32_t  n_top;
++    int32_t  n_pick;
++    int32_t  n_blk;
++    int32_t  n_extra;
++    int32_t  ne1;
++    int32_t  ne2;
++    int32_t  n_grp1;
++    int32_t  n_pad;
++    uint64_t nbk0;
++    uint64_t nbk1;
++    uint64_t nbk2;
++    uint64_t nbk3;
++    uint64_t nbs0;
++    uint64_t nbs1;
++    uint64_t nbs2;
++    uint64_t nbs3;
++    uint64_t nbb0;
++    uint64_t nbb1;
++    uint64_t nbe0;
++    uint64_t nbe1;
++    uint64_t nbe2;
++    uint64_t nbe3;
++    uint64_t nbd1;
++    uint64_t nbd2;
++    uint64_t nbd3;
++    uint64_t nbm1;
++    uint64_t nbm2;
++    uint64_t nbm3;
++} ggml_metal_kargs_top_k_rows;
++
+ typedef struct {
+     int32_t  n_kv;
+     int32_t  m1;
+diff --git a/ggml/src/ggml-metal/ggml-metal-ops.cpp b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+index 66f63b8..8a17372 100644
+--- a/ggml/src/ggml-metal/ggml-metal-ops.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+@@ -354,6 +354,10 @@ static int ggml_metal_op_encode_impl(ggml_metal_op_t ctx, int idx) {
+             {
+                 n_fuse = ggml_metal_op_top_k_mask(ctx, idx);
+             } break;
++        case GGML_OP_CUSTOM:
++            {
++                n_fuse = ggml_metal_op_custom(ctx, idx);
++            } break;
+         case GGML_OP_DSV4_HC_COMB:
+         case GGML_OP_DSV4_HC_PRE:
+         case GGML_OP_DSV4_HC_POST:
+@@ -1280,6 +1284,14 @@ int ggml_metal_op_cumsum(ggml_metal_op_t ctx, int idx) {
+     return 1;
+ }
+ 
++static int ggml_metal_op_lightning_indexer_impl(
++        ggml_metal_op_t ctx,
++        ggml_tensor * op,
++        const ggml_tensor * k_src,
++        const ggml_tensor * k_idxs,
++        bool const_w,
++        float const_w_val);
++
+ int ggml_metal_op_get_rows(ggml_metal_op_t ctx, int idx) {
+     if (ctx->use_fusion()) {
+         int n = 1;
+@@ -1288,6 +1300,16 @@ int ggml_metal_op_get_rows(ggml_metal_op_t ctx, int idx) {
+             ctx->count_fusions(fusion);
+             return ggml_metal_op_gdn_conv_hist(ctx, idx);
+         }
++        if (fusion && ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_LIGHTNING_INDEXER_GATHER) {
++            ctx->count_fusions(fusion);
++            ggml_tensor * gr = ctx->node(idx);
++            const bool has_fill = (n == 3);
++            ggml_tensor * fl = has_fill ? ctx->node(idx + 1) : nullptr;
++            ggml_tensor * li = ctx->node(idx + n - 1);
++            const float cw = has_fill ? ggml_get_op_params_f32(fl, 0) : 0.0f;
++            ggml_metal_op_lightning_indexer_impl(ctx, li, gr->src[0], gr->src[1], has_fill, cw);
++            return n;
++        }
+     }
+ 
+     ggml_tensor * op = ctx->node(idx);
+@@ -1438,17 +1460,22 @@ int ggml_metal_op_diag(ggml_metal_op_t ctx, int idx) {
+     return 1;
+ }
+ 
+-int ggml_metal_op_lightning_indexer(ggml_metal_op_t ctx, int idx) {
+-    ggml_tensor * op = ctx->node(idx);
+-
++static int ggml_metal_op_lightning_indexer_impl(
++        ggml_metal_op_t ctx,
++        ggml_tensor * op,
++        const ggml_tensor * k_src,
++        const ggml_tensor * k_idxs,
++        bool const_w,
++        float const_w_val) {
+     ggml_metal_encoder_t enc = ctx->enc;
+ 
+     GGML_ASSERT(op->op == GGML_OP_LIGHTNING_INDEXER);
+ 
+     const ggml_tensor * q = op->src[0];
+-    const ggml_tensor * k = op->src[1];
++    const ggml_tensor * k = k_src ? k_src : op->src[1];
+     const ggml_tensor * w = op->src[2];
+     const ggml_tensor * m = op->src[3];
++    const bool indexed    = k_idxs != nullptr;
+ 
+     GGML_ASSERT(q->type == GGML_TYPE_F32);
+     GGML_ASSERT(k->type == GGML_TYPE_F32  ||
+@@ -1466,8 +1493,10 @@ int ggml_metal_op_lightning_indexer(ggml_metal_op_t ctx, int idx) {
+ 
+     GGML_ASSERT(q->ne[0] == OP_LIGHTNING_INDEXER_DK);
+ 
++    const int32_t n_kv = (int32_t) op->src[1]->ne[2];
++
+     ggml_metal_kargs_lightning_indexer args = {
+-        /*.n_kv      =*/ (int32_t) k->ne[2],
++        /*.n_kv      =*/ n_kv,
+         /*.n_batch   =*/ (int32_t) q->ne[2],
+         /*.mask_ne3  =*/ (int32_t) m->ne[3],
+         /*.nb1       =*/ op->nb[1],
+@@ -1475,35 +1504,228 @@ int ggml_metal_op_lightning_indexer(ggml_metal_op_t ctx, int idx) {
+         /*.nbq1      =*/ q->nb[1],
+         /*.nbq2      =*/ q->nb[2],
+         /*.nbq3      =*/ q->nb[3],
+-        /*.nbk2      =*/ k->nb[2],
+-        /*.nbk3      =*/ k->nb[3],
++        /*.nbk2      =*/ indexed ? k->nb[1] : k->nb[2],
++        /*.nbk3      =*/ indexed ? 0        : k->nb[3],
+         /*.nbw1      =*/ w->nb[1],
+         /*.nbw3      =*/ w->nb[3],
+         /*.nbm1      =*/ m->nb[1],
+         /*.nbm3      =*/ m->nb[3],
++        /*.const_w   =*/ const_w_val,
+     };
+ 
+-    ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(q),  1);
+-    ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(k),  2);
+-    ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(w),  3);
+-    ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(m),  4);
++    const ggml_metal_buffer_id bid_q = ggml_metal_get_buffer_id(q);
++
++    ggml_metal_encoder_set_buffer(enc, bid_q, 1);
++    ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(k), 2);
++    ggml_metal_encoder_set_buffer(enc, const_w ? bid_q : ggml_metal_get_buffer_id(w), 3);
++    ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(m), 4);
+     ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(op), 5);
++    ggml_metal_encoder_set_buffer(enc, indexed ? ggml_metal_get_buffer_id(k_idxs) : bid_q, 6);
+ 
+     const int nsg   = OP_LIGHTNING_INDEXER_NSG;
+     const int nkptg = OP_LIGHTNING_INDEXER_NKPSG*nsg;
+     const int nbptg = OP_LIGHTNING_INDEXER_NBPTG;
+ 
+-    auto pipeline = ggml_metal_library_get_pipeline_lightning_indexer(ctx->lib, op);
++    auto pipeline = ggml_metal_library_get_pipeline_lightning_indexer(ctx->lib, op, k->type, indexed, const_w);
+     ggml_metal_encoder_set_pipeline(enc, pipeline);
+     ggml_metal_encoder_set_bytes(enc, &args, sizeof(args), 0);
+     ggml_metal_encoder_dispatch_threadgroups(enc,
+-            (k->ne[2] + nkptg - 1)/nkptg,
++            (n_kv + nkptg - 1)/nkptg,
+             (q->ne[2] + nbptg - 1)/nbptg,
+             q->ne[3], 32, nsg, 1);
+ 
+     return 1;
+ }
+ 
++int ggml_metal_op_lightning_indexer(ggml_metal_op_t ctx, int idx) {
++    return ggml_metal_op_lightning_indexer_impl(ctx, ctx->node(idx), nullptr, nullptr, false, 0.0f);
++}
++
++// bit-packing choice for grouped ggml_internal_top_k_rows (n_group > 1):
++// returns bits-per-pick (2/4/8/16/32) when the packed rows_of array fits in 28 KiB threadgroup memory,
++// or 0 when a device scratch buffer is needed instead
++static int32_t ggml_metal_top_k_rows_bpp(int32_t n_group, int64_t n_pick, size_t * shmem_out) {
++    const int32_t bpp = n_group <= 2  ? 2  :
++                        n_group <= 4  ? 4  :
++                        n_group <= 8  ? 8  :
++                        n_group <= 16 ? 16 : 32;
++    const int64_t ppw     = 32 / bpp;
++    const int64_t n_words = (n_pick + ppw - 1) / ppw;
++    const size_t  shmem   = GGML_PAD(std::max<size_t>(16, (size_t) n_words * sizeof(uint32_t)), 16);
++    if (shmem <= 28672) {
++        if (shmem_out) {
++            *shmem_out = shmem;
++        }
++        return bpp;
++    }
++    if (shmem_out) {
++        *shmem_out = 16;
++    }
++    return 0;
++}
++
++size_t ggml_metal_op_top_k_rows_extra(const ggml_tensor * op) {
++    const char * id = ggml_internal_op_id(op);
++    if (!id || std::strcmp(id, "ggml_internal_top_k_rows") != 0) {
++        return 0;
++    }
++
++    const int32_t n_kv    = ggml_get_op_params_i32(op, GGML_INTERNAL_OP_PARAMS + 0);
++    const int32_t n_group = ggml_get_op_params_i32(op, GGML_INTERNAL_OP_PARAMS + 1);
++    if (n_group <= 1) {
++        return 0;
++    }
++
++    const ggml_tensor * top_k  = op->src[0];
++    const ggml_tensor * score  = op->src[1];
++    const ggml_tensor * blocks = op->src[2];
++    const int64_t n_pick   = blocks ? blocks->ne[1] : score ? score->ne[0] : n_kv;
++    const int64_t n_grp1   = (top_k->ne[1] + n_group - 1) / n_group;
++    const int64_t n_groups = n_grp1 * top_k->ne[2] * top_k->ne[3];
++
++    if (ggml_metal_top_k_rows_bpp(n_group, n_pick, nullptr) > 0) {
++        return 0;
++    }
++
++    return GGML_PAD((size_t) n_groups * (size_t) n_pick * sizeof(uint32_t), 16);
++}
++
++int ggml_metal_op_custom(ggml_metal_op_t ctx, int idx) {
++    ggml_tensor * op = ctx->node(idx);
++    const char * id  = ggml_internal_op_id(op);
++    GGML_ASSERT(id != nullptr && std::strcmp(id, "ggml_internal_top_k_rows") == 0);
++
++    int n_fuse = 1;
++    ggml_tensor * op_list = op;
++    ggml_tensor * op_mask = nullptr;
++    bool both = false;
++
++    if (ctx->use_fusion()) {
++        int n = 1;
++        const ggml_metal_fusion * fusion = ctx->can_fuse(idx, GGML_METAL_FUSION_FULL, &n);
++        if (fusion && ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_TOP_K_ROWS_PAIR) {
++            ctx->count_fusions(fusion);
++            ggml_tensor * a = ctx->node(idx);
++            ggml_tensor * b = ctx->node(idx + 1);
++            if (a->type == GGML_TYPE_I32) {
++                op_list = a;
++                op_mask = b;
++            } else {
++                op_list = b;
++                op_mask = a;
++            }
++            both   = true;
++            n_fuse = n;
++        }
++    }
++
++    ggml_metal_library_t lib = ctx->lib;
++    ggml_metal_encoder_t enc = ctx->enc;
++
++    const ggml_tensor * top_k  = op_list->src[0];
++    const ggml_tensor * score  = op_list->src[1];
++    const ggml_tensor * blocks = op_list->src[2];
++    const ggml_tensor * extra  = op_list->src[3];
++
++    const int32_t n_kv    = ggml_get_op_params_i32(op_list, GGML_INTERNAL_OP_PARAMS + 0);
++    const int32_t n_group = ggml_get_op_params_i32(op_list, GGML_INTERNAL_OP_PARAMS + 1);
++    const int32_t n_res   = (int32_t) op_list->ne[0];
++    const int32_t n_top   = (int32_t) top_k->ne[0];
++    const int32_t ne1     = (int32_t) top_k->ne[1];
++    const int32_t ne2     = (int32_t) top_k->ne[2];
++    const int32_t ne3     = (int32_t) top_k->ne[3];
++    const int32_t n_grp1  = (ne1 + n_group - 1) / n_group;
++    const int32_t n_blk   = blocks ? (int32_t) blocks->ne[0] : 1;
++    const int32_t n_pick  = blocks ? (int32_t) blocks->ne[1] : score ? (int32_t) score->ne[0] : n_kv;
++    const int32_t n_extra = extra  ? (int32_t) extra->ne[0]  : 0;
++
++    int32_t n_pad = 1;
++    while (n_pad < n_top) {
++        n_pad <<= 1;
++    }
++
++    const bool has_score  = score  != nullptr;
++    const bool has_blocks = blocks != nullptr;
++    const bool has_extra  = extra  != nullptr;
++    const bool grouped    = n_group > 1;
++
++    ggml_metal_kargs_top_k_rows args = {
++        /*.n_res   =*/ n_res,
++        /*.n_kv    =*/ n_kv,
++        /*.n_group =*/ n_group,
++        /*.n_top   =*/ n_top,
++        /*.n_pick  =*/ n_pick,
++        /*.n_blk   =*/ n_blk,
++        /*.n_extra =*/ n_extra,
++        /*.ne1     =*/ ne1,
++        /*.ne2     =*/ ne2,
++        /*.n_grp1  =*/ n_grp1,
++        /*.n_pad   =*/ n_pad,
++        /*.nbk0    =*/ top_k->nb[0],
++        /*.nbk1    =*/ top_k->nb[1],
++        /*.nbk2    =*/ top_k->nb[2],
++        /*.nbk3    =*/ top_k->nb[3],
++        /*.nbs0    =*/ score  ? score->nb[0]  : 0,
++        /*.nbs1    =*/ score  ? score->nb[1]  : 0,
++        /*.nbs2    =*/ score  ? score->nb[2]  : 0,
++        /*.nbs3    =*/ score  ? score->nb[3]  : 0,
++        /*.nbb0    =*/ blocks ? blocks->nb[0] : 0,
++        /*.nbb1    =*/ blocks ? blocks->nb[1] : 0,
++        /*.nbe0    =*/ extra  ? extra->nb[0]  : 0,
++        /*.nbe1    =*/ extra  ? extra->nb[1]  : 0,
++        /*.nbe2    =*/ extra  ? extra->nb[2]  : 0,
++        /*.nbe3    =*/ extra  ? extra->nb[3]  : 0,
++        /*.nbd1    =*/ op_list->nb[1],
++        /*.nbd2    =*/ op_list->nb[2],
++        /*.nbd3    =*/ op_list->nb[3],
++        /*.nbm1    =*/ op_mask ? op_mask->nb[1] : 0,
++        /*.nbm2    =*/ op_mask ? op_mask->nb[2] : 0,
++        /*.nbm3    =*/ op_mask ? op_mask->nb[3] : 0,
++    };
++
++    const ggml_type out_type = both ? op_mask->type : op_list->type;
++
++    size_t shmem = 0;
++    int32_t bpp  = 0;
++    if (grouped) {
++        bpp = ggml_metal_top_k_rows_bpp(n_group, n_pick, &shmem);
++    } else {
++        shmem = GGML_PAD((size_t) n_pad * sizeof(int32_t), 16);
++    }
++
++    auto pipeline = ggml_metal_library_get_pipeline_top_k_rows(
++            lib, out_type, grouped, has_score, has_blocks, has_extra, both, bpp);
++
++    const ggml_metal_buffer_id bid_top_k = ggml_metal_get_buffer_id(top_k);
++    const ggml_metal_buffer_id bid_dst   = ggml_metal_get_buffer_id(op_list);
++    const ggml_metal_buffer_id bid_dst_m = both ? ggml_metal_get_buffer_id(op_mask) : bid_dst;
++
++    ggml_metal_encoder_set_pipeline(enc, pipeline);
++    ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
++    ggml_metal_encoder_set_buffer  (enc, bid_top_k, 1);
++    ggml_metal_encoder_set_buffer  (enc, has_score  ? ggml_metal_get_buffer_id(score)  : bid_top_k, 2);
++    ggml_metal_encoder_set_buffer  (enc, has_blocks ? ggml_metal_get_buffer_id(blocks) : bid_top_k, 3);
++    ggml_metal_encoder_set_buffer  (enc, has_extra  ? ggml_metal_get_buffer_id(extra)  : bid_top_k, 4);
++    ggml_metal_encoder_set_buffer  (enc, bid_dst,   5);
++    ggml_metal_encoder_set_buffer  (enc, bid_dst_m, 6);
++
++    if (grouped) {
++        ggml_metal_buffer_id bid_scratch = bid_dst;
++        if (bpp == 0) {
++            bid_scratch.offs += ggml_nbytes(op_list);
++        }
++        ggml_metal_encoder_set_buffer(enc, bid_scratch, 7);
++    }
++
++    ggml_metal_encoder_set_threadgroup_memory_size(enc, shmem, 0);
++
++    const int nth = std::min(256, ggml_metal_pipeline_max_theads_per_threadgroup(pipeline));
++    const int64_t n_groups = grouped ? ((int64_t) n_grp1 * ne2 * ne3) : ((int64_t) ne1 * ne2 * ne3);
++    ggml_metal_encoder_dispatch_threadgroups(enc, n_groups, 1, 1, nth, 1, 1);
++
++    return n_fuse;
++}
++
+ int ggml_metal_op_top_k_mask(ggml_metal_op_t ctx, int idx) {
+     ggml_tensor * op = ctx->node(idx);
+ 
+@@ -4350,12 +4572,16 @@ size_t ggml_metal_op_flash_attn_ext_extra_tmp(const ggml_tensor * op) {
+     // note: always reserve the temp buffer to avoid graph reallocations
+     if (true) {
+         const int64_t nwg = 32;
+-        const int64_t ne01_max = std::min(ne01, 32);
++        // with kv_rows, large batches (ne01*ne03 > 32, e.g. QSA prefill) use nwg=1 and do not need tmp;
++        // still reserve for up to 32 total queries so smaller decode graphs can reuse the reserve allocation
++        const int64_t n_q_tmp = op->src[5] != nullptr
++            ? std::min<int64_t>((int64_t) ne01 * ne03, 32)
++            : (int64_t) std::min(ne01, 32) * ne03;
+ 
+         // temp buffer for writing the results from each workgroup
+         // - ne20: the size of the Value head
+         // -  + 2: the S and M values for each intermediate result
+-        res += ggml_type_size(GGML_TYPE_F32)*(ne01_max*ne02*ne03*nwg*(ne20 + 2));
++        res += ggml_type_size(GGML_TYPE_F32)*(n_q_tmp*ne02*nwg*(ne20 + 2));
+     }
+ 
+     return res;
+@@ -4997,7 +5223,19 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
+                           props_dev->gpu_family,
+                           (int) op->src[1]->type,
+                           (int) ne00, (int) ne20,   // dk, dv (ne00 == dk for FA)
+-                          ne11, ne01);
++                          ne11_attn, ne01);
++
++        // With mqk spills eliminated, Q=4 NE=1 handles 3..4 grouped QSA queries in a single KV pass
++        // with 0 register spills. Kill switch: GGML_METAL_FA_VEC_ROWS_Q4=0
++        if (has_rows && !use_sparse && ne01 >= 3 && ne00 == 256 && ne20 == 256 && kv_type == GGML_TYPE_F16) {
++            static const bool rows_q4 = [] {
++                const char * e = std::getenv("GGML_METAL_FA_VEC_ROWS_Q4");
++                return e == nullptr || *e == '\0' || std::atoi(e) != 0;
++            }();
++            if (rows_q4) {
++                cfg = { 4, 1 };
++            }
++        }
+ 
+         int nqptg = cfg.Q; // queries per threadgroup
+ 
+@@ -5133,6 +5371,13 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
+                     nsg *= 2;
+                 }
+             }
++        } else if (has_rows && (int64_t) ne01 * ne03 > 32) {
++            // large batch with K/V row lists (e.g. QSA prefill): slices*heads already fill the GPU
++            nwg = 1;
++            nsg = 1;
++            while (2*nwg*nsg*ncpsg < ne11_attn && nsg < 4) {
++                nsg *= 2;
++            }
+         } else {
+             nwg = 32;
+             nsg = 1;
+@@ -7064,10 +7309,25 @@ static void ggml_metal_op_top_k_radix(ggml_metal_op_t ctx, int idx) {
+     GGML_TENSOR_LOCALS( int32_t, ne0, op->src[0], ne);
+     GGML_TENSOR_LOCALS(uint64_t, nb0, op->src[0], nb);
+ 
+-    auto pipeline = ggml_metal_library_get_pipeline_top_k_radix(lib, op);
++    static const bool top_k_reg = [] {
++        const char * e = std::getenv("GGML_METAL_TOP_K_REG");
++        return e == nullptr || *e == '\0' || std::atoi(e) != 0;
++    }();
++
++    bool use_reg = top_k_reg && op->src[0]->type == GGML_TYPE_F32 && op->type == GGML_TYPE_I32 && ne00 <= 4096;
++
++    auto pipeline = use_reg
++        ? ggml_metal_library_get_pipeline_top_k_radix_reg(lib, op)
++        : ggml_metal_library_get_pipeline_top_k_radix(lib, op);
+ 
+     // one workgroup per row; radix-select the k-th largest value
+-    const int nth = std::min(1024, ggml_metal_pipeline_max_theads_per_threadgroup(pipeline));
++    const int nth_want = use_reg ? (ne00 <= 2048 ? 256 : 512) : 1024;
++    int nth = std::min(nth_want, ggml_metal_pipeline_max_theads_per_threadgroup(pipeline));
++    if (use_reg && 8*nth < ne00) {
++        use_reg  = false;
++        pipeline = ggml_metal_library_get_pipeline_top_k_radix(lib, op);
++        nth      = std::min(1024, ggml_metal_pipeline_max_theads_per_threadgroup(pipeline));
++    }
+ 
+     ggml_metal_kargs_top_k args = {
+         /*.ne00  =*/ ne00,
+diff --git a/ggml/src/ggml-metal/ggml-metal-ops.h b/ggml/src/ggml-metal/ggml-metal-ops.h
+index 2e3283b..04bea9a 100644
+--- a/ggml/src/ggml-metal/ggml-metal-ops.h
++++ b/ggml/src/ggml-metal/ggml-metal-ops.h
+@@ -53,6 +53,7 @@ size_t ggml_metal_op_argmax_extra(const struct ggml_tensor * op);
+ bool ggml_metal_op_top_k_use_radix(const struct ggml_tensor * op);
+ 
+ size_t ggml_metal_op_top_k_extra(const struct ggml_tensor * op);
++size_t ggml_metal_op_top_k_rows_extra(const struct ggml_tensor * op);
+ 
+ size_t ggml_metal_op_conv_2d_extra_tmp(const struct ggml_tensor * op);
+ 
+@@ -69,6 +70,7 @@ int ggml_metal_op_set_rows          (ggml_metal_op_t ctx, int idx);
+ int ggml_metal_op_diag              (ggml_metal_op_t ctx, int idx);
+ int ggml_metal_op_lightning_indexer (ggml_metal_op_t ctx, int idx);
+ int ggml_metal_op_top_k_mask        (ggml_metal_op_t ctx, int idx);
++int ggml_metal_op_custom            (ggml_metal_op_t ctx, int idx);
+ int ggml_metal_op_dsv4_hc           (ggml_metal_op_t ctx, int idx);
+ int ggml_metal_op_dsv4_hc_post_gate (ggml_metal_op_t ctx, int idx);
+ int ggml_metal_op_hc_post_norm     (ggml_metal_op_t ctx, int idx);
+diff --git a/ggml/src/ggml-metal/ggml-metal.cpp b/ggml/src/ggml-metal/ggml-metal.cpp
+index 5572736..061bb1e 100644
+--- a/ggml/src/ggml-metal/ggml-metal.cpp
++++ b/ggml/src/ggml-metal/ggml-metal.cpp
+@@ -311,6 +311,10 @@ static size_t ggml_backend_metal_buffer_type_get_alloc_size(ggml_backend_buffer_
+             {
+                 res += ggml_metal_op_top_k_extra(tensor);
+             } break;
++        case GGML_OP_CUSTOM:
++            {
++                res += ggml_metal_op_top_k_rows_extra(tensor);
++            } break;
+         case GGML_OP_CONV_2D:
+             {
+                 res += ggml_metal_op_conv_2d_extra_tmp(tensor);
+diff --git a/ggml/src/ggml-metal/kernels/argsort.metal b/ggml/src/ggml-metal/kernels/argsort.metal
+index e840611..53a9a65 100644
+--- a/ggml/src/ggml-metal/kernels/argsort.metal
++++ b/ggml/src/ggml-metal/kernels/argsort.metal
+@@ -428,6 +428,183 @@ kernel void kernel_top_k_f32_i32(
+     }
+ }
+ 
++// register-cached radix-select for medium rows (ncols <= 8*ntg_x, e.g. ncols <= 2048 at ntg=256
++// or ncols <= 4096 at ntg=512): reads src0_row from device memory ONCE instead of 6 times and
++// runs with 8-16 warps per threadgroup instead of 32. Bit-identical to kernel_top_k_f32_i32.
++kernel void kernel_top_k_f32_i32_reg(
++        constant   ggml_metal_kargs_top_k & args,
++        device   const char * src0,
++        device      int32_t * dst,
++        threadgroup atomic_uint * histo     [[threadgroup(0)]],
++        threadgroup        uint * sh_bucket [[threadgroup(1)]],
++        threadgroup        uint * sh_above  [[threadgroup(2)]],
++        uint3   tgpig[[threadgroup_position_in_grid]],
++        ushort3 tpitg[[thread_position_in_threadgroup]],
++        ushort3   ntg[[threads_per_threadgroup]]) {
++    constexpr uint MAX_PER = 8u;
++
++    const uint ncols = args.ne00;
++    const uint top_k = args.top_k;
++    const uint i01   = tgpig[0];
++    const uint i02   = tgpig[1];
++    const uint i03   = tgpig[2];
++
++    device const float * src0_row = (device const float *) (src0 + args.nb01*i01 + args.nb02*i02 + args.nb03*i03);
++    device     int32_t * dst_row  = dst + top_k*(i01 + args.ne01*i02 + args.ne01*args.ne02*i03);
++
++    const uint tid   = tpitg.x;
++    const uint ntg_x = ntg.x;
++    const uint lane  = tid & 31u;
++    const uint wg    = tid >> 5u;
++    const uint nw    = ntg_x >> 5u;
++    const uint wstep = (ncols + nw - 1u) / nw;
++    const uint wlo   = wg * wstep;
++    const uint whi   = MIN(wlo + wstep, ncols);
++
++    uint keys[MAX_PER];
++    FOR_UNROLL (uint s = 0; s < MAX_PER; ++s) {
++        const uint i = wlo + 32u*s + lane;
++        keys[s] = i < whi ? ggml_top_k_f2ui(src0_row[i]) : 0u;
++    }
++
++    uint prefix  = 0;
++    uint desired = top_k;
++
++    for (int shift = 24; shift >= 0; shift -= 8) {
++        for (uint i = tid; i < 256u; i += ntg_x) {
++            atomic_store_explicit(&histo[i], 0u, memory_order_relaxed);
++        }
++        threadgroup_barrier(mem_flags::mem_threadgroup);
++
++        const uint hi_mask   = (shift + 8 >= 32) ? 0u : (0xFFFFFFFFu << uint(shift + 8));
++        const uint prefix_hi = prefix & hi_mask;
++
++        FOR_UNROLL (uint s = 0; s < MAX_PER; ++s) {
++            const uint i = wlo + 32u*s + lane;
++            if (i < whi && (keys[s] & hi_mask) == prefix_hi) {
++                atomic_fetch_add_explicit(&histo[(keys[s] >> uint(shift)) & 0xFFu], 1u, memory_order_relaxed);
++            }
++        }
++        threadgroup_barrier(mem_flags::mem_threadgroup);
++
++        if (tid < 32u) {
++            const uint top = 255u - 8u*tid;
++
++            uint c[8];
++            uint sum = 0;
++            FOR_UNROLL (uint j = 0; j < 8u; ++j) {
++                c[j] = atomic_load_explicit(&histo[top - j], memory_order_relaxed);
++                sum += c[j];
++            }
++            uint acc = simd_prefix_exclusive_sum(sum);
++
++            const simd_vote::vote_t hit = simd_vote::vote_t(simd_ballot(acc + sum >= desired));
++            if (tid == (uint) ctz(hit)) {
++                uint b = top;
++                FOR_UNROLL (uint j = 0; j < 8u; ++j) {
++                    if (acc + c[j] >= desired) {
++                        b = top - j;
++                        break;
++                    }
++                    acc += c[j];
++                }
++                *sh_bucket = b;
++                *sh_above  = acc;
++            }
++        }
++        threadgroup_barrier(mem_flags::mem_threadgroup);
++
++        prefix  |= *sh_bucket << uint(shift);
++        desired -= *sh_above;
++
++        threadgroup_barrier(mem_flags::mem_threadgroup);
++    }
++
++    const uint threshold = prefix;
++
++    uint ca = 0;
++    uint ct = 0;
++    FOR_UNROLL (uint s = 0; s < MAX_PER; ++s) {
++        const uint i = wlo + 32u*s + lane;
++        if (i < whi) {
++            ca += (keys[s] >  threshold) ? 1u : 0u;
++            ct += (keys[s] == threshold) ? 1u : 0u;
++        }
++    }
++
++    const uint wca = simd_sum(ca);
++    const uint wct = simd_sum(ct);
++    if (lane == 0u) {
++        atomic_store_explicit(&histo[wg],       wca, memory_order_relaxed);
++        atomic_store_explicit(&histo[32u + wg], wct, memory_order_relaxed);
++    }
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++
++    if (tid < 32u) {
++        const bool valid = tid < nw;
++        const uint sa = valid ? atomic_load_explicit(&histo[tid],       memory_order_relaxed) : 0u;
++        const uint st = valid ? atomic_load_explicit(&histo[32u + tid], memory_order_relaxed) : 0u;
++        const uint ea = simd_prefix_exclusive_sum(sa);
++        const uint et = simd_prefix_exclusive_sum(st);
++        if (valid) {
++            atomic_store_explicit(&histo[tid],       ea, memory_order_relaxed);
++            atomic_store_explicit(&histo[32u + tid], et, memory_order_relaxed);
++        }
++        const uint ta = simd_sum(sa);
++        const uint tt = simd_sum(st);
++        if (tid == 0u) {
++            *sh_bucket = ta;
++            *sh_above  = tt;
++        }
++    }
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++
++    const uint above_total = *sh_bucket;
++    const uint tie_total   = *sh_above;
++    const uint base_wa = atomic_load_explicit(&histo[wg],       memory_order_relaxed);
++    const uint base_wt = above_total + atomic_load_explicit(&histo[32u + wg], memory_order_relaxed);
++
++    const uint excl_a = simd_prefix_exclusive_sum(ca);
++    const uint excl_t = simd_prefix_exclusive_sum(ct);
++
++    if (tie_total <= top_k - above_total) {
++        uint na = 0;
++        uint nt = 0;
++        FOR_UNROLL (uint s = 0; s < MAX_PER; ++s) {
++            const uint i = wlo + 32u*s + lane;
++            if (i < whi) {
++                if (keys[s] > threshold) {
++                    dst_row[base_wa + excl_a + na] = (int32_t) i;
++                    ++na;
++                } else if (keys[s] == threshold) {
++                    dst_row[base_wt + excl_t + nt] = (int32_t) i;
++                    ++nt;
++                }
++            }
++        }
++    } else {
++        uint na = 0;
++        FOR_UNROLL (uint s = 0; s < MAX_PER; ++s) {
++            const uint i = wlo + 32u*s + lane;
++            if (i < whi && keys[s] > threshold) {
++                dst_row[base_wa + excl_a + na] = (int32_t) i;
++                ++na;
++            }
++        }
++
++        uint tt = 0;
++        FOR_UNROLL (uint s = 0; s < MAX_PER; ++s) {
++            const uint i   = wlo + 32u*s + lane;
++            const bool t   = (i < whi) && (keys[s] == threshold);
++            const uint pos = base_wt + tt + simd_prefix_exclusive_sum((uint) t);
++            if (t && pos < top_k) {
++                dst_row[pos] = (int32_t) i;
++            }
++            tt += simd_sum((uint) t);
++        }
++    }
++}
++
+ // fused SOFT_MAX or sqrt(softplus) + top-k + GET_ROWS (+ optional norm/scale) for MoE routing.
+ // One SIMDgroup handles one token row; n_expert is limited to 1024 by the host.
+ kernel void kernel_topk_moe_f32(
+diff --git a/ggml/src/ggml-metal/kernels/fa_aux.metal b/ggml/src/ggml-metal/kernels/fa_aux.metal
+index f45795d..868aca3 100644
+--- a/ggml/src/ggml-metal/kernels/fa_aux.metal
++++ b/ggml/src/ggml-metal/kernels/fa_aux.metal
+@@ -532,7 +532,9 @@ kernel void kernel_flash_attn_ext_vec_reduce(
+ #undef DV
+ }
+ 
+-constant short FC_lightning_indexer_nh [[function_constant(FC_LIGHTNING_INDEXER + 0)]];
++constant short FC_lightning_indexer_nh      [[function_constant(FC_LIGHTNING_INDEXER + 0)]];
++constant bool  FC_lightning_indexer_indexed [[function_constant(FC_LIGHTNING_INDEXER + 1)]];
++constant bool  FC_lightning_indexer_const_w [[function_constant(FC_LIGHTNING_INDEXER + 2)]];
+ 
+ template<
+     typename kd4x4_t,
+@@ -540,11 +542,12 @@ template<
+     void (*deq_k)(device const kd4x4_t *, short, thread half4x4 &)>
+ kernel void kernel_lightning_indexer(
+         constant ggml_metal_kargs_lightning_indexer & args,
+-        device const char * q,
+-        device const char * k,
+-        device const char * w,
+-        device const char * m,
+-        device       char * dst,
++        device const char    * q,
++        device const char    * k,
++        device const char    * w,
++        device const char    * m,
++        device       char    * dst,
++        device const int32_t * k_idxs,
+         uint3  tgpig[[threadgroup_position_in_grid]],
+         ushort tiitg[[thread_index_in_threadgroup]],
+         ushort tiisg[[thread_index_in_simdgroup]],
+@@ -577,7 +580,10 @@ kernel void kernel_lightning_indexer(
+         half4x4 tmp;
+ 
+         if (i_kv_0 + ik < args.n_kv) {
+-            device const kd4x4_t * kr = (device const kd4x4_t *) (k + (i_kv_0 + ik)*args.nbk2 + i_stream*args.nbk3);
++            const int64_t row = FC_lightning_indexer_indexed
++                ? (int64_t) k_idxs[i_kv_0 + ik]
++                : (int64_t) (i_kv_0 + ik);
++            device const kd4x4_t * kr = (device const kd4x4_t *) (k + row*args.nbk2 + i_stream*args.nbk3);
+ 
+             deq_k(kr + i16/nl_k, i16%nl_k, tmp);
+         } else {
+@@ -631,7 +637,9 @@ kernel void kernel_lightning_indexer(
+             }
+ 
+             if (tiitg < NHPTG) {
+-                sw[tiitg] = i_head + tiitg < NH ? ((device const float *) pw)[i_head + tiitg] : 0.0f;
++                sw[tiitg] = i_head + tiitg < NH
++                    ? (FC_lightning_indexer_const_w ? args.const_w : ((device const float *) pw)[i_head + tiitg])
++                    : 0.0f;
+             }
+ 
+             threadgroup_barrier(mem_flags::mem_threadgroup);
+diff --git a/ggml/src/ggml-metal/kernels/fa_vec_common.metal b/ggml/src/ggml-metal/kernels/fa_vec_common.metal
+index a47d0f9..fe70182 100644
+--- a/ggml/src/ggml-metal/kernels/fa_vec_common.metal
++++ b/ggml/src/ggml-metal/kernels/fa_vec_common.metal
+@@ -269,13 +269,13 @@ kernel void kernel_flash_attn_ext_vec(
+                 ic = 0;
+             }
+ 
+-            // load the KV row indices for the current block into shared memory
+-            // note: with kv_rows the pad buffer holds the gathered rows in column order, so no list is needed
+-            if (FC_flash_attn_ext_vec_has_sparse || (FC_flash_attn_ext_vec_has_rows && !use_pad)) {
++            // load sparse indices before the mask (sparse masks index through spidx);
++            // for kv_rows, defer loading rows_list until after the -INF block skip below
++            if (FC_flash_attn_ext_vec_has_sparse) {
+                 FOR_UNROLL (short ii = 0; ii < C/NW; ++ii) {
+                     const short i = ii*NW + tiisg;
+ 
+-                    spidx[i] = FC_flash_attn_ext_vec_has_rows ? rows_list[ic + i] : pidx[ic + i];
++                    spidx[i] = pidx[ic + i];
+                 }
+                 simdgroup_barrier(mem_flags::mem_threadgroup);
+             }
+@@ -290,15 +290,6 @@ kernel void kernel_flash_attn_ext_vec(
+                             sm[qq*C + tiisg] = -MAXHALF;
+                         }
+                     }
+-                } else if (FC_flash_attn_ext_vec_has_rows) {
+-                    // the mask is compact: column ic maps to cache row spidx[tiisg]
+-                    FOR_UNROLL (short qq = 0; qq < Q; ++qq) {
+-                        if ((iq1*Q + qq) < args.ne01) {
+-                            sm[qq*C + tiisg] = pm[qq][ic + tiisg];
+-                        } else {
+-                            sm[qq*C + tiisg] = -MAXHALF;
+-                        }
+-                    }
+                 } else {
+                     FOR_UNROLL (short qq = 0; qq < Q; ++qq) {
+                         if ((iq1*Q + qq) < args.ne01) {
+@@ -329,6 +320,18 @@ kernel void kernel_flash_attn_ext_vec(
+                 }
+             }
+ 
++            // load K/V row list for non-skipped kv_rows blocks (the pad buffer is already gathered)
++            if (FC_flash_attn_ext_vec_has_rows && !use_pad) {
++                FOR_UNROLL (short ii = 0; ii < C/NW; ++ii) {
++                    const short i = ii*NW + tiisg;
++
++                    spidx[i] = rows_list[ic + i];
++                }
++            }
++
++            // make sm (and spidx for kv_rows) visible across lanes before tx == 0 reads sm in Q*K^T
++            simdgroup_barrier(mem_flags::mem_threadgroup);
++
+             // Q*K^T
+             {
+                 device      const k4_t * pk4 = nullptr;
+@@ -339,15 +342,15 @@ kernel void kernel_flash_attn_ext_vec(
+                     pk4 += ty*NS10/4 + tx;
+                 }
+ 
+-                qk_t mqk[Q][C/NE];
+-                FOR_UNROLL (short qq = 0; qq < Q; ++qq) {
+-                    FOR_UNROLL (short cc = 0; cc < C/NE; ++cc) {
+-                        mqk[qq][cc] = 0.0f;
++                // each simdgroup processes Q queries and NE (NW/NL) cache elements per step;
++                // writing ss directly from tx == 0 avoids a dynamically-indexed mqk[Q][C/NE]
++                // array that spills to thread-private memory when Q > 1 or NE > 1
++                FOR_UNROLL (short cc = 0; cc < C/NE; ++cc) {
++                    qk_t mqk[Q];
++                    FOR_UNROLL (short qq = 0; qq < Q; ++qq) {
++                        mqk[qq] = 0.0f;
+                     }
+-                }
+ 
+-                // each simdgroup processes Q queries and NE (NW/NL) cache elements
+-                FOR_UNROLL (short cc = 0; cc < C/NE; ++cc) {
+                     if (FC_flash_attn_ext_vec_has_sparse || FC_flash_attn_ext_vec_has_rows) {
+                         // the KV rows are gathered from the index list; -1 entries are padding
+                         const int i11 = (FC_flash_attn_ext_vec_has_rows && use_pad) ? (ic + NE*cc + ty) : spidx[NE*cc + ty];
+@@ -357,7 +360,7 @@ kernel void kernel_flash_attn_ext_vec(
+                                 FOR_UNROLL (short ii = 0; ii < DK4/NL; ++ii) {
+                                     const k4_t k_elem = pk4s[ii*NL];
+                                     FOR_UNROLL (short qq = 0; qq < Q; ++qq) {
+-                                        mqk[qq][cc] += dot((float4) k_elem, (float4) sq4[qq*PK4 + ii*NL + tx]);
++                                        mqk[qq] += dot((float4) k_elem, (float4) sq4[qq*PK4 + ii*NL + tx]);
+                                     }
+                                 }
+                             } else {
+@@ -371,7 +374,7 @@ kernel void kernel_flash_attn_ext_vec(
+                                     fa_vec_dequant<k4_t, kd4_t, deq_k_t4>::apply(pk + i/nl_k, i%nl_k, mk, f8_lut);
+ 
+                                     FOR_UNROLL (short qq = 0; qq < Q; ++qq) {
+-                                        mqk[qq][cc] += dot((float4) mk, (float4) sq4[qq*PK4 + i]);
++                                        mqk[qq] += dot((float4) mk, (float4) sq4[qq*PK4 + i]);
+                                     }
+                                 }
+                             }
+@@ -380,7 +383,7 @@ kernel void kernel_flash_attn_ext_vec(
+                         FOR_UNROLL (short ii = 0; ii < DK4/NL; ++ii) {
+                             const k4_t k_elem = pk4[cc*NE*NS10/4 + ii*NL];
+                             FOR_UNROLL (short qq = 0; qq < Q; ++qq) {
+-                                mqk[qq][cc] += dot((float4) k_elem, (float4) sq4[qq*PK4 + ii*NL + tx]);
++                                mqk[qq] += dot((float4) k_elem, (float4) sq4[qq*PK4 + ii*NL + tx]);
+                             }
+                         }
+                     } else {
+@@ -394,14 +397,15 @@ kernel void kernel_flash_attn_ext_vec(
+                             fa_vec_dequant<k4_t, kd4_t, deq_k_t4>::apply(pk + i/nl_k, i%nl_k, mk, f8_lut);
+ 
+                             FOR_UNROLL (short qq = 0; qq < Q; ++qq) {
+-                                mqk[qq][cc] += dot((float4) mk, (float4) sq4[qq*PK4 + i]);
++                                mqk[qq] += dot((float4) mk, (float4) sq4[qq*PK4 + i]);
+                             }
+                         }
+                     }
+ 
++                    const short col = NE*cc + ty;
+                     FOR_UNROLL (short qq = 0; qq < Q; ++qq) {
+                         if (NE == 1) {
+-                            mqk[qq][cc] = simd_sum(mqk[qq][cc]);
++                            mqk[qq] = simd_sum(mqk[qq]);
+                         } else {
+                             // simdgroup reduce (NE = 4)
+                             // [ 0 ..  7] -> [ 0]
+@@ -409,46 +413,43 @@ kernel void kernel_flash_attn_ext_vec(
+                             // [16 .. 23] -> [16]
+                             // [24 .. 31] -> [24]
+                             if (NE <= 1) {
+-                                mqk[qq][cc] += simd_shuffle_down(mqk[qq][cc], 16);
++                                mqk[qq] += simd_shuffle_down(mqk[qq], 16);
+                             }
+                             if (NE <= 2) {
+-                                mqk[qq][cc] += simd_shuffle_down(mqk[qq][cc],  8);
++                                mqk[qq] += simd_shuffle_down(mqk[qq],  8);
+                             }
+                             if (NE <= 4) {
+-                                mqk[qq][cc] += simd_shuffle_down(mqk[qq][cc],  4);
++                                mqk[qq] += simd_shuffle_down(mqk[qq],  4);
+                             }
+                             if (NE <= 8) {
+-                                mqk[qq][cc] += simd_shuffle_down(mqk[qq][cc],  2);
++                                mqk[qq] += simd_shuffle_down(mqk[qq],  2);
+                             }
+                             if (NE <= 16) {
+-                                mqk[qq][cc] += simd_shuffle_down(mqk[qq][cc],  1);
++                                mqk[qq] += simd_shuffle_down(mqk[qq],  1);
+                             }
+-
+-                            // broadcast
+-                            mqk[qq][cc] = simd_shuffle(mqk[qq][cc], NL*ty);
+                         }
+-                    }
+-                }
+ 
+-                FOR_UNROLL (short qq = 0; qq < Q; ++qq) {
+-                    if (FC_flash_attn_ext_vec_has_mask &&
+-                       !FC_flash_attn_ext_vec_has_scap &&
+-                       !FC_flash_attn_ext_vec_has_bias) {
+-                        ss[qq*C + NE*tx + ty] = fma(mqk[qq][tx], args.scale, (qk_t) sm[qq*C + NE*tx + ty]);
+-                    } else {
+-                        mqk[qq][tx] *= args.scale;
++                        if (tx == 0) {
++                            if (FC_flash_attn_ext_vec_has_mask &&
++                               !FC_flash_attn_ext_vec_has_scap &&
++                               !FC_flash_attn_ext_vec_has_bias) {
++                                ss[qq*C + col] = fma(mqk[qq], args.scale, (qk_t) sm[qq*C + col]);
++                            } else {
++                                qk_t val = mqk[qq]*args.scale;
+ 
+-                        if (FC_flash_attn_ext_vec_has_scap) {
+-                            mqk[qq][tx] = args.logit_softcap*precise::tanh(mqk[qq][tx]);
+-                        }
++                                if (FC_flash_attn_ext_vec_has_scap) {
++                                    val = args.logit_softcap*precise::tanh(val);
++                                }
+ 
+-                        if (FC_flash_attn_ext_vec_has_bias) {
+-                            mqk[qq][tx] += (qk_t) sm[qq*C + NE*tx + ty]*slope;
+-                        } else {
+-                            mqk[qq][tx] += (qk_t) sm[qq*C + NE*tx + ty];
+-                        }
++                                if (FC_flash_attn_ext_vec_has_bias) {
++                                    val += (qk_t) sm[qq*C + col]*slope;
++                                } else {
++                                    val += (qk_t) sm[qq*C + col];
++                                }
+ 
+-                        ss[qq*C + NE*tx + ty] = mqk[qq][tx];
++                                ss[qq*C + col] = val;
++                            }
++                        }
+                     }
+                 }
+             }
+diff --git a/ggml/src/ggml-metal/kernels/misc.metal b/ggml/src/ggml-metal/kernels/misc.metal
+index f124c19..31c8de8 100644
+--- a/ggml/src/ggml-metal/kernels/misc.metal
++++ b/ggml/src/ggml-metal/kernels/misc.metal
+@@ -1015,3 +1015,305 @@ typedef decltype(kernel_top_k_mask<float>) kernel_top_k_mask_f_t;
+ 
+ template [[host_name("kernel_top_k_mask_f16")]] kernel kernel_top_k_mask_h_t kernel_top_k_mask<half>;
+ template [[host_name("kernel_top_k_mask_f32")]] kernel kernel_top_k_mask_f_t kernel_top_k_mask<float>;
++
++//
++// ggml_internal_top_k_rows (qwen4exp QSA cell lists and masks)
++//
++
++constant bool    FC_top_k_rows_has_score  [[function_constant(FC_TOP_K_ROWS + 0)]];
++constant bool    FC_top_k_rows_has_blocks [[function_constant(FC_TOP_K_ROWS + 1)]];
++constant bool    FC_top_k_rows_has_extra  [[function_constant(FC_TOP_K_ROWS + 2)]];
++constant bool    FC_top_k_rows_both       [[function_constant(FC_TOP_K_ROWS + 3)]];
++constant int32_t FC_top_k_rows_bpp        [[function_constant(FC_TOP_K_ROWS + 4)]];
++
++// ungrouped (n_group == 1): one threadgroup per row; bitonic-sorts the row's n_top picks in
++// threadgroup memory (ascending pick order, matching CPU std::sort), then emits the n_res list
++// and/or mask entries with coalesced writes
++template <typename T>
++kernel void kernel_top_k_rows_ungrouped(
++        constant ggml_metal_kargs_top_k_rows & args,
++        device const char * top_k,
++        device const char * score,
++        device const char * blocks,
++        device const char * extra,
++        device       char * dst,
++        device       char * dst_m,
++        threadgroup int32_t * picks [[threadgroup(0)]],
++        uint3   tgpig[[threadgroup_position_in_grid]],
++        ushort  tiitg[[thread_index_in_threadgroup]],
++        ushort3   ntg[[threads_per_threadgroup]]) {
++    const int ir = (int) tgpig.x;
++    const int i1 = ir % args.ne1;
++    const int i2 = (ir / args.ne1) % args.ne2;
++    const int i3 = ir / (args.ne1*args.ne2);
++
++    const int tid  = (int) tiitg;
++    const int ntgx = (int) ntg.x;
++
++    device const char * top_k_row = top_k + i1*args.nbk1 + i2*args.nbk2 + i3*args.nbk3;
++
++    const int n_top = args.n_top;
++    const int n_pad = args.n_pad; // power of 2 >= max(n_top, 1)
++
++    for (int j = tid; j < n_pad; j += ntgx) {
++        picks[j] = j < n_top ? *(device const int32_t *) (top_k_row + j*args.nbk0) : 0x7FFFFFFF;
++    }
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++
++    // in-place ascending bitonic sort of picks[0..n_pad-1]
++    for (int k = 2; k <= n_pad; k <<= 1) {
++        for (int j = k >> 1; j > 0; j >>= 1) {
++            for (int idx = tid; idx < (n_pad >> 1); idx += ntgx) {
++                const int  lo  = idx & (j - 1);
++                const int  a   = ((idx - lo) << 1) + lo;
++                const int  b   = a + j;
++                const bool asc = (a & k) == 0;
++                const int  va  = picks[a];
++                const int  vb  = picks[b];
++                if (asc ? (va > vb) : (va < vb)) {
++                    picks[a] = vb;
++                    picks[b] = va;
++                }
++            }
++            threadgroup_barrier(mem_flags::mem_threadgroup);
++        }
++    }
++
++    device const char * score_row = score + i1*args.nbs1 + i2*args.nbs2 + i3*args.nbs3;
++    device const char * extra_row = extra + i1*args.nbe1 + i2*args.nbe2 + i3*args.nbe3;
++    device       char * dst_row   = dst   + i1*args.nbd1 + i2*args.nbd2 + i3*args.nbd3;
++    device       char * dst_m_row = dst_m + i1*args.nbm1 + i2*args.nbm2 + i3*args.nbm3;
++
++    const int n_blk      = FC_top_k_rows_has_blocks ? args.n_blk : 1;
++    const int n_pick_end = n_top*n_blk;
++    const int n_ext_end  = n_pick_end + (FC_top_k_rows_has_extra ? args.n_extra : 0);
++
++    for (int e = tid; e < args.n_res; e += ntgx) {
++        int32_t c = -1;
++        if (e < n_pick_end) {
++            const int32_t p = picks[e / n_blk];
++            bool live = p >= 0 && p < args.n_pick;
++            if (live && FC_top_k_rows_has_score) {
++                const float s = *(device const float *) (score_row + p*args.nbs0);
++                live = (s > -INFINITY);
++            }
++            if (live) {
++                c = FC_top_k_rows_has_blocks
++                    ? *(device const int32_t *) (blocks + (e % n_blk)*args.nbb0 + p*args.nbb1)
++                    : p;
++            }
++        } else if (FC_top_k_rows_has_extra && e < n_ext_end) {
++            c = *(device const int32_t *) (extra_row + (e - n_pick_end)*args.nbe0);
++        }
++        if (c < 0 || c >= args.n_kv) {
++            c = -1;
++        }
++
++        if (FC_top_k_rows_both) {
++            ((device int32_t *) dst_row)[e] = c;
++            ((device T       *) dst_m_row)[e] = c >= 0 ? T(0.0f) : T(-INFINITY);
++        } else if (is_same<T, int32_t>::value) {
++            ((device int32_t *) dst_row)[e] = c;
++        } else {
++            ((device T *) dst_row)[e] = c >= 0 ? T(0.0f) : T(-INFINITY);
++        }
++    }
++}
++
++typedef decltype(kernel_top_k_rows_ungrouped<int32_t>) kernel_top_k_rows_ug_i_t;
++typedef decltype(kernel_top_k_rows_ungrouped<half>)    kernel_top_k_rows_ug_h_t;
++typedef decltype(kernel_top_k_rows_ungrouped<float>)   kernel_top_k_rows_ug_f_t;
++
++template [[host_name("kernel_top_k_rows_ug_i32")]] kernel kernel_top_k_rows_ug_i_t kernel_top_k_rows_ungrouped<int32_t>;
++template [[host_name("kernel_top_k_rows_ug_f16")]] kernel kernel_top_k_rows_ug_h_t kernel_top_k_rows_ungrouped<half>;
++template [[host_name("kernel_top_k_rows_ug_f32")]] kernel kernel_top_k_rows_ug_f_t kernel_top_k_rows_ungrouped<float>;
++
++template <typename T>
++static inline void top_k_rows_grouped_emit(
++        constant ggml_metal_kargs_top_k_rows & args,
++        device char * dst,
++        device char * dst_m,
++        int g, int i2, int i3,
++        int e, int32_t c, uint rows) {
++    c = (c >= 0 && c < args.n_kv) ? c : -1;
++    if (FC_top_k_rows_both) {
++        device int32_t * dst_i32 = (device int32_t *) (dst + g*args.nbd1 + i2*args.nbd2 + i3*args.nbd3);
++        dst_i32[e] = c;
++        for (int j = 0; j < args.n_group; ++j) {
++            device T * mrow = (device T *) (dst_m + (g*args.n_group + j)*args.nbm1 + i2*args.nbm2 + i3*args.nbm3);
++            mrow[e] = (c >= 0 && ((rows >> (uint) j) & 1u) != 0) ? T(0.0f) : T(-INFINITY);
++        }
++    } else if (is_same<T, int32_t>::value) {
++        device int32_t * dst_i32 = (device int32_t *) (dst + g*args.nbd1 + i2*args.nbd2 + i3*args.nbd3);
++        dst_i32[e] = c;
++    } else {
++        for (int j = 0; j < args.n_group; ++j) {
++            device T * mrow = (device T *) (dst + (g*args.n_group + j)*args.nbd1 + i2*args.nbd2 + i3*args.nbd3);
++            mrow[e] = (c >= 0 && ((rows >> (uint) j) & 1u) != 0) ? T(0.0f) : T(-INFINITY);
++        }
++    }
++}
++
++// grouped (n_group > 1): one threadgroup per group of n_group rows.
++// When FC_top_k_rows_bpp > 0 (2, 4, 8, 16, or 32), the per-pick row bitmask is bit-packed in
++// threadgroup memory (zero device scratch traffic). When FC_top_k_rows_bpp == 0, it falls back
++// to device scratch memory (one uint32_t per pick per group).
++template <typename T>
++kernel void kernel_top_k_rows_grouped(
++        constant ggml_metal_kargs_top_k_rows & args,
++        device const char * top_k,
++        device const char * score,
++        device const char * blocks,
++        device const char * extra,
++        device       char * dst,
++        device       char * dst_m,
++        device       char * scratch,
++        threadgroup atomic_uint * sh_rows [[threadgroup(0)]],
++        uint3   tgpig[[threadgroup_position_in_grid]],
++        ushort  tiitg[[thread_index_in_threadgroup]],
++        ushort  tiisg[[thread_index_in_simdgroup]],
++        ushort  sgitg[[simdgroup_index_in_threadgroup]],
++        ushort3   ntg[[threads_per_threadgroup]]) {
++    const int ig = (int) tgpig.x;
++    const int g  = ig % args.n_grp1;
++    const int i2 = (ig / args.n_grp1) % args.ne2;
++    const int i3 = ig / (args.n_grp1*args.ne2);
++
++    const int tid  = (int) tiitg;
++    const int ntgx = (int) ntg.x;
++    const int nsg  = ntgx >> 5;
++
++    const int n_group = args.n_group;
++    const int n_pick  = args.n_pick;
++    const int n_top   = args.n_top;
++    const int n_blk   = FC_top_k_rows_has_blocks ? args.n_blk : 1;
++
++    const int bpp = FC_top_k_rows_bpp;
++    const int ppw = bpp > 0 ? (32 / bpp) : 1;
++    device atomic_uint * dev_rows = (bpp == 0)
++        ? ((device atomic_uint *) scratch + (int64_t) ig*n_pick)
++        : nullptr;
++
++    // 1. zero rows_of bitmask
++    if (bpp > 0) {
++        const int n_words = (n_pick + ppw - 1) / ppw;
++        for (int w = tid; w < n_words; w += ntgx) {
++            atomic_store_explicit(&sh_rows[w], 0u, memory_order_relaxed);
++        }
++        threadgroup_barrier(mem_flags::mem_threadgroup);
++    } else {
++        for (int p = tid; p < n_pick; p += ntgx) {
++            atomic_store_explicit(&dev_rows[p], 0u, memory_order_relaxed);
++        }
++        threadgroup_barrier(mem_flags::mem_device);
++    }
++
++    // 2. mark the rows in which each pick is live
++    for (int k = tid; k < n_group*n_top; k += ntgx) {
++        const int j  = k / n_top;
++        const int i1 = g*n_group + j;
++        if (i1 >= args.ne1) {
++            break;
++        }
++        const int kp = k - j*n_top;
++        const int32_t p = *(device const int32_t *) (top_k + kp*args.nbk0 + i1*args.nbk1 + i2*args.nbk2 + i3*args.nbk3);
++        if (p < 0 || p >= n_pick) {
++            continue;
++        }
++        if (FC_top_k_rows_has_score) {
++            const float s = *(device const float *) (score + p*args.nbs0 + i1*args.nbs1 + i2*args.nbs2 + i3*args.nbs3);
++            if (!(s > -INFINITY)) {
++                continue;
++            }
++        }
++        if (bpp > 0) {
++            const int  w   = p / ppw;
++            const uint bit = (1u << (uint) j) << (uint) ((p % ppw)*bpp);
++            atomic_fetch_or_explicit(&sh_rows[w], bit, memory_order_relaxed);
++        } else {
++            atomic_fetch_or_explicit(&dev_rows[p], 1u << (uint) j, memory_order_relaxed);
++        }
++    }
++
++    if (bpp > 0) {
++        threadgroup_barrier(mem_flags::mem_threadgroup);
++    } else {
++        threadgroup_barrier(mem_flags::mem_device);
++    }
++
++    // 3. compact marked picks in ascending pick order
++    threadgroup uint sh_cnt[32];
++
++    const uint lane_mask = tiisg == 0 ? 0u : (0xFFFFFFFFu >> (32u - tiisg));
++    const uint pick_mask = (bpp == 32 || bpp == 0) ? 0xFFFFFFFFu : ((1u << (uint) bpp) - 1u);
++    int n_listed = 0;
++
++    for (int p0 = 0; p0 < n_pick; p0 += ntgx) {
++        const int p = p0 + tid;
++        uint rows = 0u;
++        if (p < n_pick) {
++            if (bpp > 0) {
++                const uint word = atomic_load_explicit(&sh_rows[p / ppw], memory_order_relaxed);
++                rows = (word >> (uint) ((p % ppw)*bpp)) & pick_mask;
++            } else {
++                rows = atomic_load_explicit(&dev_rows[p], memory_order_relaxed);
++            }
++        }
++
++        const simd_vote::vote_t ballot = simd_vote::vote_t(simd_ballot(rows != 0u));
++        if (tiisg == 0) {
++            sh_cnt[sgitg] = popcount((uint) ballot);
++        }
++        threadgroup_barrier(mem_flags::mem_threadgroup);
++
++        int before = 0;
++        int total  = 0;
++        for (int s = 0; s < nsg; ++s) {
++            const int c = (int) sh_cnt[s];
++            if (s < (int) sgitg) {
++                before += c;
++            }
++            total += c;
++        }
++        threadgroup_barrier(mem_flags::mem_threadgroup);
++
++        if (rows != 0u) {
++            const int e0 = (n_listed + before + (int) popcount((uint) ballot & lane_mask))*n_blk;
++            for (int i = 0; i < n_blk; ++i) {
++                const int32_t c = FC_top_k_rows_has_blocks
++                    ? *(device const int32_t *) (blocks + i*args.nbb0 + p*args.nbb1)
++                    : (int32_t) p;
++                top_k_rows_grouped_emit<T>(args, dst, dst_m, g, i2, i3, e0 + i, c, rows);
++            }
++        }
++        n_listed += total;
++    }
++
++    // 4. extra cells of each row in the group, then -1 / -inf padding
++    const int e_extra = n_listed*n_blk;
++    const int n_extra = FC_top_k_rows_has_extra ? args.n_extra : 0;
++
++    if (FC_top_k_rows_has_extra) {
++        for (int k = tid; k < n_group*n_extra; k += ntgx) {
++            const int j  = k / n_extra;
++            const int i1 = g*n_group + j;
++            const int ke = k - j*n_extra;
++            const int32_t c = i1 < args.ne1
++                ? *(device const int32_t *) (extra + ke*args.nbe0 + i1*args.nbe1 + i2*args.nbe2 + i3*args.nbe3)
++                : -1;
++            top_k_rows_grouped_emit<T>(args, dst, dst_m, g, i2, i3, e_extra + k, c, 1u << (uint) j);
++        }
++    }
++
++    for (int e = e_extra + n_group*n_extra + tid; e < args.n_res; e += ntgx) {
++        top_k_rows_grouped_emit<T>(args, dst, dst_m, g, i2, i3, e, -1, 0u);
++    }
++}
++
++typedef decltype(kernel_top_k_rows_grouped<int32_t>) kernel_top_k_rows_gr_i_t;
++typedef decltype(kernel_top_k_rows_grouped<half>)    kernel_top_k_rows_gr_h_t;
++typedef decltype(kernel_top_k_rows_grouped<float>)   kernel_top_k_rows_gr_f_t;
++
++template [[host_name("kernel_top_k_rows_gr_i32")]] kernel kernel_top_k_rows_gr_i_t kernel_top_k_rows_grouped<int32_t>;
++template [[host_name("kernel_top_k_rows_gr_f16")]] kernel kernel_top_k_rows_gr_h_t kernel_top_k_rows_grouped<half>;
++template [[host_name("kernel_top_k_rows_gr_f32")]] kernel kernel_top_k_rows_gr_f_t kernel_top_k_rows_grouped<float>;
+diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
+index 5bc6435..45e336c 100644
+--- a/src/models/qwen4exp.cpp
++++ b/src/models/qwen4exp.cpp
+@@ -941,7 +941,7 @@ public:
+         // the scatter mask shape follows n_kv
+         res &= n_kv              == idx->get_n_kv();
+         res &= n_new             == mctx->get_n_kpool_new();
+-        res &= n_group           == sel_group(params.cparams, params.ubatch);
++        res &= n_group           == sel_group(params.cparams, params.ubatch, idx->get_n_kv());
+ 
+         return res;
+     }
+@@ -959,11 +959,30 @@ public:
+     // in a shared list each token computes over the picks of both tokens, and the pair loads the rows they share once
+     // every graph takes the lists, at any cache size: a graph of another shape replaces the reserved allocation, and
+     // the growing graphs of a prompt then re-plan it at every ubatch
+-    static uint32_t sel_group(const llama_cparams & cparams, const llama_ubatch & ubatch) {
++    static uint32_t sel_group(const llama_cparams & cparams, const llama_ubatch & ubatch, uint32_t n_kv) {
+         if (!cparams.flash_attn || !cparams.fused_kv_rows || !cparams.fused_top_k_mask) {
+             return 0;
+         }
++        // Below LLAMA_KV_ROWS_MIN_KV (default 8192), masked sequential fa_vec beats indirect kv_rows gather
++        // on M4 Pro (105.6 vs 101.2 tok/s at 4.5K) and keeps <8K prefill+decode 100% bit-identical to stock.
++        // At >= 8192, kv_rows wins decisively on both prefill and decode (93.4 vs 89.0 at 9K, O(2048) flat
++        // out to 100K). Set LLAMA_KV_ROWS_MIN_KV=0 for always-on, LLAMA_KV_ROWS_DISABLE=1 for off.
++        static const uint32_t min_kv = [] {
++            const char * env = getenv("LLAMA_KV_ROWS_MIN_KV");
++            return env && *env ? (uint32_t) std::max(0, atoi(env)) : 8192u;
++        }();
++        if (n_kv < min_kv) {
++            return 0;
++        }
+         if (ubatch.n_tokens <= 8*ubatch.n_seqs_unq && ubatch.n_tokens <= 64) {
++            // Group consecutive decode/verify tokens of a single sequence (default 1 = off; >1 hurts on M4 Pro).
++            static const uint32_t decode_group = [] {
++                const char * env = getenv("LLAMA_KV_ROWS_DECODE_GROUP");
++                return env && *env ? (uint32_t) std::max(1, atoi(env)) : 1u;
++            }();
++            if (decode_group > 1 && ubatch.n_seqs_unq == 1 && ubatch.n_tokens > 1) {
++                return std::min<uint32_t>(decode_group, ubatch.n_tokens);
++            }
+             return 1;
+         }
+         // TODO: temporary, to measure the prompt group size on other devices; remove before merge
+@@ -1037,7 +1056,7 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
+         }
+         // the top blocks plus the tail
+         inp->n_sel = kpool*std::min<uint32_t>(n_pool, hparams.indexer_top_k / kpool) + kpool - 1;
+-        inp->n_group = llm_graph_input_kpool::sel_group(cparams, ubatch);
++        inp->n_group = llm_graph_input_kpool::sel_group(cparams, ubatch, inp->n_kv);
+     }
+ 
+     inp->new_pool_idxs = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kpool, inp->n_new);
+@@ -1245,6 +1264,8 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_mask(
+     q = build_norm(q, model.layers[il].index_q_norm, nullptr, LLM_NORM_RMS, il);
+     q = build_rope(q, inp_pos, il);
+     cb(q, "indexer_q", il);
++    // expand q before score so GET_ROWS (pooled) + FILL (weights) + LIGHTNING_INDEXER stay adjacent for Metal fusion
++    ggml_build_forward_expand(gf, q);
+ 
+     // the reference sums the rectified head scores unweighted, scaled by 1/sqrt(head_dim),
+     // which is the lightning indexer with every head weight set to that scale
+@@ -1276,6 +1297,10 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_mask(
+                 inp_kpool->n_kv, n_res, n_group, type_mask); // [n_res, n_groups*n_group]
+         cb(sel, "indexer_sel", il);
+ 
++        // keep the I32 list and F16 mask adjacent in the graph so Metal fuses them into one pass
++        ggml_build_forward_expand(gf, *sel_rows);
++        ggml_build_forward_expand(gf, sel);
++
+         // probed with the row-list attention: a backend without the op keeps the mask path
+         res->add_fused_node({LLM_FUSED_OP_FLASH_ATTN_KV_ROWS, *sel_rows, il});
+         res->add_fused_node({LLM_FUSED_OP_FLASH_ATTN_KV_ROWS, sel,       il});
+-- 
+2.50.1 (Apple Git-155)
+
