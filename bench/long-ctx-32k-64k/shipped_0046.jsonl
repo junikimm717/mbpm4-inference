@@ -1,0 +1,4 @@
+{"label": "shipped_0046", "case": "32k_t0", "temp": 0.0, "prompt_n": 37808, "cache_n": 0, "pp_tps": 554.8, "gen": 512, "tg_tps": 111.6, "draft_n": 414, "accepted": 349, "accept_rate": 0.843, "needles": "3/3", "sha": "79a201a56242"}
+{"label": "shipped_0046", "case": "32k_t1", "temp": 1.0, "prompt_n": 43, "cache_n": 37751, "pp_tps": 162.2, "gen": 512, "tg_tps": 105.3, "draft_n": 425, "accepted": 328, "accept_rate": 0.772, "needles": null, "sha": "8dda05fcb561"}
+{"label": "shipped_0046", "case": "64k_t0", "temp": 0.0, "prompt_n": 75805, "cache_n": 0, "pp_tps": 567.3, "gen": 512, "tg_tps": 114.2, "draft_n": 414, "accepted": 358, "accept_rate": 0.865, "needles": "3/3", "sha": "38d699c7b5e1"}
+{"label": "shipped_0046", "case": "64k_t1", "temp": 1.0, "prompt_n": 43, "cache_n": 75748, "pp_tps": 164.9, "gen": 512, "tg_tps": 101.8, "draft_n": 413, "accepted": 325, "accept_rate": 0.787, "needles": null, "sha": "7364fd303e6b"}

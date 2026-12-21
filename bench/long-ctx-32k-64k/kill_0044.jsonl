@@ -1,0 +1,2 @@
+{"label": "kill_0044", "case": "32k_t0", "temp": 0.0, "prompt_n": 37808, "cache_n": 0, "pp_tps": 554.8, "gen": 512, "tg_tps": 110.0, "draft_n": 416, "accepted": 364, "accept_rate": 0.875, "needles": "3/3", "sha": "d4d5be2e4f42"}
+{"label": "kill_0044", "case": "32k_t1", "temp": 1.0, "prompt_n": 43, "cache_n": 37751, "pp_tps": 158.0, "gen": 512, "tg_tps": 93.1, "draft_n": 398, "accepted": 308, "accept_rate": 0.774, "needles": null, "sha": "3aa8353a1d04"}
