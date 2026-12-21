@@ -1,0 +1,90 @@
+# How a Hash Map Works
+
+A **hash map** (also called a hash table) is a data structure that stores key-value pairs and provides fast lookups — typically **O(1) average time** for insertion, retrieval, and deletion.
+
+---
+
+## The Core Idea
+
+The goal is to go from:
+
+```
+key → value
+```
+
+...without searching through every entry (like a list). A hash map achieves this by **computing** where to store a value based on its key.
+
+---
+
+## Step-by-Step: How It Works
+
+### 1. The Hash Function
+
+A **hash function** converts a key into an **index** (a number) that points to a slot in an underlying array.
+
+```
+hash("apple") → 3
+hash("banana") → 7
+hash("cherry") → 1
+```
+
+A good hash function:
+- Distributes keys **uniformly** across the array
+- Is **deterministic** (same key → same index)
+- Is **fast** to compute
+
+**Example** — a simple hash function for strings:
+```
+hash(key) = (sum of character codes) % array_size
+```
+
+### 2. The Bucket Array
+
+The hash map maintains an **array of buckets** (slots). Each bucket can hold one or more key-value pairs.
+
+```
+Index:    [0]      [1]
+=====
+# Merging Two Sorted Lists in Python
+
+## Implementation
+
+```python
+from typing import List
+
+
+def merge_sorted(list1: List[int], list2: List[int]) -> List[int]:
+    """
+    Merges two sorted lists into a single sorted list.
+
+    Uses the classic two-pointer technique: compares the current
+    smallest element of each list and takes the smaller one.
+
+    Args:
+        list1: First sorted list of integers.
+        list2: Second sorted list of integers.
+
+    Returns:
+        A new sorted list containing all elements from both lists.
+
+    Time Complexity:  O(n + m) where n = len(list1), m = len(list2)
+    Space Complexity: O(n + m) for the result list.
+    """
+    merged = []
+    i = 0  # pointer for list1
+    j = 0  # pointer for list2
+
+    # Compare elements from both lists and take the smaller one
+    while i < len(list1) and j < len(list2):
+        if list1[i] <= list2[j]:
+            merged.append(list1[i])
+            i += 1
+        else:
+            merged.append(list2[j])
+            j += 1
+
+    # Append any remaining elements from whichever list still has them
+    while i < len(list1):
+        merged.append(list1[i])
+       
+=====

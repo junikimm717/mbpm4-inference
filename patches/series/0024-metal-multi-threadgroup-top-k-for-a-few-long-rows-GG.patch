@@ -1,0 +1,307 @@
+From 8470b2230d754a09b7786330d1de95217779b07c Mon Sep 17 00:00:00 2001
+From: Juni Kim <junikimm717@gmail.com>
+Date: Sat, 19 Dec 2026 15:28:00 -0500
+Subject: [PATCH] metal : multi-threadgroup top-k for a few long rows
+ (GGML_METAL_TOP_K_MT)
+
+The radix top-k runs one row per threadgroup, so a single 248K-entry vocab row
+(output shortlist, sampling top-k) ran on one GPU core: ~265 us. Six short
+passes over row chunks (3 histogram levels for the exact threshold, per-chunk
+counts, column-order writes) take ~50 us. Deterministic; test-backend-ops TOP_K
+534/534. Spec-decode bench mean 104.3 -> 107.4 tok/s. GGML_METAL_TOP_K_MT=0 = off.
+---
+ ggml/src/ggml-metal/ggml-metal-ops.cpp    |  86 ++++++++++-
+ ggml/src/ggml-metal/kernels/argsort.metal | 169 ++++++++++++++++++++++
+ 2 files changed, 254 insertions(+), 1 deletion(-)
+
+diff --git a/ggml/src/ggml-metal/ggml-metal-ops.cpp b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+index 42ba79d..8778581 100644
+--- a/ggml/src/ggml-metal/ggml-metal-ops.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+@@ -7028,6 +7028,85 @@ static int ggml_metal_op_top_k_bitonic_ncols_thold(void) {
+     return 128;
+ }
+ 
++// multi-threadgroup top-k (kernel_top_k_mt_*): a few long rows, e.g. the vocab shortlist and sampling top-k
++#define GGML_METAL_TOP_K_MT_ROW 8976 // uints of scratch per row, TKMT_ROW in argsort.metal
++static bool ggml_metal_op_top_k_use_mt(const ggml_tensor * op) {
++    static const bool enabled = [] { const char * e = getenv("GGML_METAL_TOP_K_MT"); return !e || atoi(e) != 0; }();
++    const int64_t ncols = op->src[0]->ne[0];
++    const int64_t k     = op->ne[0];
++    return enabled && op->src[0]->type == GGML_TYPE_F32 && ncols >= 16384 && ncols <= 256*4096 &&
++           ggml_nrows(op->src[0]) <= 16 && k >= 1 && k < ncols;
++}
++
++static void ggml_metal_op_top_k_mt(ggml_metal_op_t ctx, int idx) {
++    ggml_tensor * op = ctx->node(idx);
++
++    ggml_metal_library_t lib = ctx->lib;
++    ggml_metal_encoder_t enc = ctx->enc;
++
++    GGML_ASSERT(ggml_is_contiguous_rows(op->src[0]));
++
++    auto get = [&](const char * name) {
++        ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
++        if (!res.pipeline) {
++            res = ggml_metal_library_compile_pipeline(lib, name, name, nullptr);
++        }
++        return res;
++    };
++
++    const ggml_tensor * src0 = op->src[0];
++    ggml_metal_kargs_top_k args = {
++        /*.ne00  =*/ (int32_t) src0->ne[0],
++        /*.ne01  =*/ (int32_t) src0->ne[1],
++        /*.ne02  =*/ (int32_t) src0->ne[2],
++        /*.ne03  =*/ (int32_t) src0->ne[3],
++        /*.nb01  =*/ src0->nb[1],
++        /*.nb02  =*/ src0->nb[2],
++        /*.nb03  =*/ src0->nb[3],
++        /*.top_k =*/ (int32_t) op->ne[0],
++    };
++
++    ggml_metal_buffer_id bid_src0 = ggml_metal_get_buffer_id(src0);
++    ggml_metal_buffer_id bid_dst  = ggml_metal_get_buffer_id(op);
++    ggml_metal_buffer_id bid_tmp  = bid_dst;
++    bid_tmp.offs += ggml_nbytes(op);
++
++    const int nch  = (int) ((src0->ne[0] + 4095)/4096);
++    const int nr1  = (int) src0->ne[1];
++    const int nr23 = (int) (src0->ne[2]*src0->ne[3]);
++
++    struct step { const char * name; int nch; size_t smem; };
++    const step steps[] = {
++        { "kernel_top_k_mt_clear", 1,   0 },
++        { "kernel_top_k_mt_hist1", nch, 4096*sizeof(uint32_t) },
++        { "kernel_top_k_mt_hist2", nch, 64*sizeof(uint32_t) },
++        { "kernel_top_k_mt_hist3", nch, 64*sizeof(uint32_t) },
++        { "kernel_top_k_mt_count", nch, 64*sizeof(uint32_t) },
++        { "kernel_top_k_mt_write", nch, 64*sizeof(uint32_t) },
++    };
++    for (int i = 0; i < 6; ++i) {
++        if (i > 0) {
++            ggml_metal_op_concurrency_reset(ctx);
++        }
++        auto pipeline = get(steps[i].name);
++        ggml_metal_encoder_set_pipeline(enc, pipeline);
++        ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
++        if (i == 0) {
++            ggml_metal_encoder_set_buffer(enc, bid_tmp, 1);
++        } else {
++            ggml_metal_encoder_set_buffer(enc, bid_src0, 1);
++            ggml_metal_encoder_set_buffer(enc, bid_tmp,  2);
++            if (i >= 4) {
++                ggml_metal_encoder_set_buffer(enc, bid_dst, 3);
++            }
++        }
++        if (steps[i].smem) {
++            ggml_metal_encoder_set_threadgroup_memory_size(enc, steps[i].smem, 0);
++        }
++        ggml_metal_encoder_dispatch_threadgroups(enc, steps[i].nch, nr1, nr23, 256, 1, 1);
++    }
++}
++
+ bool ggml_metal_op_top_k_use_radix(const ggml_tensor * op) {
+     GGML_ASSERT(op->op == GGML_OP_TOP_K);
+ 
+@@ -7043,6 +7122,9 @@ size_t ggml_metal_op_top_k_extra(const ggml_tensor * op) {
+     const size_t tensor_bytes = ggml_nbytes(op);
+ 
+     size_t total;
++    if (ggml_metal_op_top_k_use_mt(op)) {
++        return sizeof(uint32_t)*GGML_METAL_TOP_K_MT_ROW*nrows;
++    }
+     if (ggml_metal_op_top_k_use_radix(op)) {
+         const size_t bitonic = 2*sizeof(int32_t)*ggml_metal_op_top_k_bitonic_ncols_thold()*nrows;
+         total = tensor_bytes > bitonic ? tensor_bytes : bitonic;
+@@ -7056,7 +7138,9 @@ size_t ggml_metal_op_top_k_extra(const ggml_tensor * op) {
+ int ggml_metal_op_top_k(ggml_metal_op_t ctx, int idx) {
+     ggml_tensor * op = ctx->node(idx);
+ 
+-    if (ggml_metal_op_top_k_use_radix(op)) {
++    if (ggml_metal_op_top_k_use_mt(op)) {
++        ggml_metal_op_top_k_mt(ctx, idx);
++    } else if (ggml_metal_op_top_k_use_radix(op)) {
+         ggml_metal_op_top_k_radix(ctx, idx);
+     } else {
+         ggml_metal_op_top_k_bitonic(ctx, idx);
+diff --git a/ggml/src/ggml-metal/kernels/argsort.metal b/ggml/src/ggml-metal/kernels/argsort.metal
+index 6c6fcb5..e840611 100644
+--- a/ggml/src/ggml-metal/kernels/argsort.metal
++++ b/ggml/src/ggml-metal/kernels/argsort.metal
+@@ -592,3 +592,172 @@ kernel void kernel_moe_reduce_f32(
+     }
+     dst[token * args.ne00 + col] = sum;
+ }
++
++// multi-threadgroup top-k for a few long rows (e.g. a 248K-entry vocab): the one-threadgroup-per-row
++// radix kernel runs a single long row on one GPU core. Here every pass spreads the row over
++// TKMT_CH-element chunks, one threadgroup each:
++//   clear -> hist1 (key bits 31..20) -> hist2 (19..8, inside the hist1 bucket) -> hist3 (7..0) ->
++//   count (per-chunk above/tied counts) -> write (column-order ranks from the per-chunk prefixes)
++// The exact threshold key T is the k-th largest; the output is all keys > T in column order, then the
++// lowest-index keys == T. Deterministic; scratch per row: see TKMT_* offsets.
++#define TKMT_NT    256
++#define TKMT_PER   16
++#define TKMT_CH    (TKMT_NT*TKMT_PER)
++#define TKMT_H1    0
++#define TKMT_H2    4096
++#define TKMT_H3    8192
++#define TKMT_TA    8448            // [T, A]
++#define TKMT_CA    8464            // per-chunk above counts
++#define TKMT_CT    (8464 + 256)    // per-chunk tie counts
++#define TKMT_ROW   (8464 + 512)
++
++static inline device uint * tkmt_scratch(device uint * s, constant ggml_metal_kargs_top_k & args, uint3 tg) {
++    return s + TKMT_ROW*(tg.y + args.ne01*(tg.z % args.ne02) + args.ne01*args.ne02*(tg.z / args.ne02));
++}
++static inline device const float * tkmt_row(device const char * src0, constant ggml_metal_kargs_top_k & args, uint3 tg) {
++    return (device const float *) (src0 + args.nb01*tg.y + args.nb02*(tg.z % args.ne02) + args.nb03*(tg.z / args.ne02));
++}
++
++// the bin (counting down from the top) where the running count reaches desired, and the count above it
++static inline uint2 tkmt_find(device const uint * h, uint nbins, uint desired, threadgroup uint * sh, ushort tid) {
++    const uint per = nbins / TKMT_NT;
++    uint s = 0;
++    for (uint j = 0; j < per; ++j) s += h[nbins - 1 - tid*per - j];
++    const uint ex = simd_prefix_exclusive_sum(s);
++    if ((tid & 31) == 31) sh[tid >> 5] = ex + s;
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++    uint base = 0;
++    for (uint w = 0; w < (uint)(tid >> 5); ++w) base += sh[w];
++    uint acc = base + ex;
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++    if (acc < desired && acc + s >= desired) {
++        for (uint j = 0; j < per; ++j) {
++            const uint b = nbins - 1 - tid*per - j;
++            const uint c = h[b];
++            if (acc + c >= desired) { sh[8] = b; sh[9] = acc; break; }
++            acc += c;
++        }
++    }
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++    const uint2 r = uint2(sh[8], sh[9]);
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++    return r;
++}
++
++kernel void kernel_top_k_mt_clear(
++        constant ggml_metal_kargs_top_k & args, device uint * scratch [[buffer(1)]],
++        uint3 tg[[threadgroup_position_in_grid]], ushort tid[[thread_index_in_threadgroup]]) {
++    device uint * s = tkmt_scratch(scratch, args, tg);
++    for (uint i = tid; i < TKMT_TA; i += TKMT_NT) s[i] = 0;
++}
++
++kernel void kernel_top_k_mt_hist1(
++        constant ggml_metal_kargs_top_k & args, device const char * src0 [[buffer(1)]], device uint * scratch [[buffer(2)]],
++        threadgroup atomic_uint * lh [[threadgroup(0)]],
++        uint3 tg[[threadgroup_position_in_grid]], ushort tid[[thread_index_in_threadgroup]]) {
++    device const float * row = tkmt_row(src0, args, tg);
++    device uint * s = tkmt_scratch(scratch, args, tg);
++    for (uint i = tid; i < 4096; i += TKMT_NT) atomic_store_explicit(&lh[i], 0u, memory_order_relaxed);
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++    const uint i0 = tg.x*TKMT_CH, i1 = min(i0 + TKMT_CH, (uint) args.ne00);
++    for (uint i = i0 + tid; i < i1; i += TKMT_NT) {
++        atomic_fetch_add_explicit(&lh[ggml_top_k_f2ui(row[i]) >> 20], 1u, memory_order_relaxed);
++    }
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++    device atomic_uint * h = (device atomic_uint *) (s + TKMT_H1);
++    for (uint i = tid; i < 4096; i += TKMT_NT) {
++        const uint c = atomic_load_explicit(&lh[i], memory_order_relaxed);
++        if (c) atomic_fetch_add_explicit(&h[i], c, memory_order_relaxed);
++    }
++}
++
++// level 2 (bits 19..8 inside the level-1 bucket) and level 3 (bits 7..0 inside the level-2 bucket)
++template <int LEVEL>
++kernel void kernel_top_k_mt_hist23(
++        constant ggml_metal_kargs_top_k & args, device const char * src0 [[buffer(1)]], device uint * scratch [[buffer(2)]],
++        threadgroup uint * sh [[threadgroup(0)]],
++        uint3 tg[[threadgroup_position_in_grid]], ushort tid[[thread_index_in_threadgroup]]) {
++    device const float * row = tkmt_row(src0, args, tg);
++    device uint * s = tkmt_scratch(scratch, args, tg);
++    const uint2 f1 = tkmt_find(s + TKMT_H1, 4096, args.top_k, sh, tid);
++    uint prefix = f1.x, shift_sel = 20, shift_bin = 8, mask = 0xFFF;
++    device atomic_uint * h = (device atomic_uint *) (s + TKMT_H2);
++    if (LEVEL == 3) {
++        const uint2 f2 = tkmt_find(s + TKMT_H2, 4096, args.top_k - f1.y, sh, tid);
++        prefix = (f1.x << 12) | f2.x; shift_sel = 8; shift_bin = 0; mask = 0xFF;
++        h = (device atomic_uint *) (s + TKMT_H3);
++    }
++    const uint i0 = tg.x*TKMT_CH, i1 = min(i0 + TKMT_CH, (uint) args.ne00);
++    for (uint i = i0 + tid; i < i1; i += TKMT_NT) {
++        const uint key = ggml_top_k_f2ui(row[i]);
++        if ((key >> shift_sel) == prefix) {
++            atomic_fetch_add_explicit(&h[(key >> shift_bin) & mask], 1u, memory_order_relaxed);
++        }
++    }
++}
++template [[host_name("kernel_top_k_mt_hist2")]] kernel void kernel_top_k_mt_hist23<2>(constant ggml_metal_kargs_top_k &, device const char *, device uint *, threadgroup uint *, uint3, ushort);
++template [[host_name("kernel_top_k_mt_hist3")]] kernel void kernel_top_k_mt_hist23<3>(constant ggml_metal_kargs_top_k &, device const char *, device uint *, threadgroup uint *, uint3, ushort);
++
++// PHASE 0: per-chunk counts of keys above / tied with T (chunk 0 also stores T and the count above it)
++// PHASE 1: write the indices at column-order ranks
++template <int PHASE>
++kernel void kernel_top_k_mt_select(
++        constant ggml_metal_kargs_top_k & args, device const char * src0 [[buffer(1)]], device uint * scratch [[buffer(2)]],
++        device int32_t * dst [[buffer(3)]],
++        threadgroup uint * sh [[threadgroup(0)]],
++        uint3 tg[[threadgroup_position_in_grid]], ushort tid[[thread_index_in_threadgroup]]) {
++    device const float * row = tkmt_row(src0, args, tg);
++    device uint * s = tkmt_scratch(scratch, args, tg);
++    const uint k = args.top_k;
++    uint T, A;
++    if (PHASE == 0) {
++        const uint2 f1 = tkmt_find(s + TKMT_H1, 4096, k, sh, tid);
++        const uint2 f2 = tkmt_find(s + TKMT_H2, 4096, k - f1.y, sh, tid);
++        const uint2 f3 = tkmt_find(s + TKMT_H3, 256,  k - f1.y - f2.y, sh, tid);
++        T = (f1.x << 20) | (f2.x << 8) | f3.x;
++        A = f1.y + f2.y + f3.y;
++        if (tg.x == 0 && tid == 0) { s[TKMT_TA] = T; s[TKMT_TA + 1] = A; }
++    } else {
++        T = s[TKMT_TA]; A = s[TKMT_TA + 1];
++    }
++    const uint i0 = tg.x*TKMT_CH, i1 = min(i0 + TKMT_CH, (uint) args.ne00);
++    if (PHASE == 0) {
++        uint ca = 0, ct = 0;
++        for (uint i = i0 + tid; i < i1; i += TKMT_NT) {
++            const uint key = ggml_top_k_f2ui(row[i]);
++            ca += key > T; ct += key == T;
++        }
++        ca = simd_sum(ca); ct = simd_sum(ct);
++        if ((tid & 31) == 0) { sh[tid >> 5] = ca; sh[8 + (tid >> 5)] = ct; }
++        threadgroup_barrier(mem_flags::mem_threadgroup);
++        if (tid == 0) {
++            uint a = 0, t = 0;
++            for (uint w = 0; w < TKMT_NT/32; ++w) { a += sh[w]; t += sh[8 + w]; }
++            s[TKMT_CA + tg.x] = a; s[TKMT_CT + tg.x] = t;
++        }
++        return;
++    }
++    // chunk bases: above keys go first, then ties
++    uint ba = 0, bt = A;
++    for (uint c = 0; c < tg.x; ++c) { ba += s[TKMT_CA + c]; bt += s[TKMT_CT + c]; }
++    if (s[TKMT_CA + tg.x] == 0 && (s[TKMT_CT + tg.x] == 0 || bt >= k)) return;
++    device int32_t * dst_row = dst + k*(tg.y + args.ne01*(tg.z % args.ne02) + args.ne01*args.ne02*(tg.z / args.ne02));
++    for (uint i = i0 + tid; i - tid < i1; i += TKMT_NT) {
++        const uint key = i < i1 ? ggml_top_k_f2ui(row[i]) : 0u;
++        const uint fa = i < i1 && key > T, ft = i < i1 && key == T;
++        const uint ea = simd_prefix_exclusive_sum(fa), et = simd_prefix_exclusive_sum(ft);
++        if ((tid & 31) == 31) { sh[tid >> 5] = ea + fa; sh[8 + (tid >> 5)] = et + ft; }
++        threadgroup_barrier(mem_flags::mem_threadgroup);
++        uint pa = 0, pt = 0, na = 0, nt = 0;
++        for (uint w = 0; w < TKMT_NT/32; ++w) {
++            if (w < (uint)(tid >> 5)) { pa += sh[w]; pt += sh[8 + w]; }
++            na += sh[w]; nt += sh[8 + w];
++        }
++        threadgroup_barrier(mem_flags::mem_threadgroup);
++        if (fa) dst_row[ba + pa + ea] = (int32_t) i;
++        if (ft && bt + pt + et < k) dst_row[bt + pt + et] = (int32_t) i;
++        ba += na; bt += nt;
++    }
++}
++template [[host_name("kernel_top_k_mt_count")]] kernel void kernel_top_k_mt_select<0>(constant ggml_metal_kargs_top_k &, device const char *, device uint *, device int32_t *, threadgroup uint *, uint3, ushort);
++template [[host_name("kernel_top_k_mt_write")]] kernel void kernel_top_k_mt_select<1>(constant ggml_metal_kargs_top_k &, device const char *, device uint *, device int32_t *, threadgroup uint *, uint3, ushort);
+-- 
+2.50.1 (Apple Git-155)
+

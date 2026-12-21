@@ -1,0 +1,211 @@
+From 0b66885282c1c690eb33286a23da62dafa5995c1 Mon Sep 17 00:00:00 2001
+From: Juni Kim <junikimm717@gmail.com>
+Date: Sun, 20 Dec 2026 09:20:20 -0500
+Subject: [PATCH 40/42] llama : depth-keyed graph cache and default capacity 16
+ (LLAMA_GRAPH_CACHE)
+
+Mixes n_kv / n_kv_rows / QSA n_pool into graph_cache_key and raises
+default LLAMA_GRAPH_CACHE from 8 to 16 so short and long requests
+coexist in the cache instead of evicting and rebuilding each other.
+100% bit-identical.
+---
+ src/llama-context.cpp           | 19 ++++++++++++-------
+ src/llama-context.h             |  6 +++---
+ src/llama-kv-cache.cpp          |  4 ++++
+ src/llama-kv-cache.h            |  1 +
+ src/llama-memory-hybrid-idx.cpp | 11 +++++++++++
+ src/llama-memory-hybrid-idx.h   |  1 +
+ src/llama-memory-hybrid.cpp     |  4 ++++
+ src/llama-memory-hybrid.h       |  1 +
+ src/llama-memory.h              |  4 ++++
+ 9 files changed, 41 insertions(+), 10 deletions(-)
+
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index feed421..2a956bb 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -659,7 +659,7 @@ llama_context::llama_context(
+ 
+         {
+             const char * env = getenv("LLAMA_GRAPH_CACHE");
+-            graph_cache_max = env ? std::max(0, atoi(env)) : 8;
++            graph_cache_max = env ? std::max(0, atoi(env)) : 16;
+ 
+             // the cached graphs share the compute buffers: not with pipeline parallelism (several copies of the inputs in
+             // flight), the MoE cache keeping experts in the compute buffers, or the meta backend recycling its tensors
+@@ -2228,16 +2228,21 @@ bool llama_context::set_adapter_cvec(
+     return res;
+ }
+ 
+-uint64_t llama_context::graph_cache_key(const llama_ubatch & ubatch, int32_t n_outputs) {
+-    return ((uint64_t) ubatch.n_tokens << 40) ^ ((uint64_t) (uint32_t) n_outputs << 16) ^ (uint64_t) ubatch.n_seqs;
++uint64_t llama_context::graph_cache_key(const llama_ubatch & ubatch, int32_t n_outputs, const llama_memory_context_i * mctx) {
++    uint64_t k = ((uint64_t) ubatch.n_tokens << 40) ^ ((uint64_t) (uint32_t) n_outputs << 16) ^ (uint64_t) ubatch.n_seqs;
++    if (mctx) {
++        const uint64_t mk = mctx->get_graph_cache_key();
++        k ^= (mk * 0x9e3779b97f4a7c15ULL) ^ (mk >> 17);
++    }
++    return k;
+ }
+ 
+ void llama_context::graph_cache_clear() {
+     graph_cache.clear();
+ }
+ 
+-void llama_context::graph_cache_select(const llama_ubatch & ubatch) {
+-    const uint64_t key = graph_cache_key(ubatch, n_outputs);
++void llama_context::graph_cache_select(const llama_ubatch & ubatch, const llama_memory_context_i * mctx) {
++    const uint64_t key = graph_cache_key(ubatch, n_outputs, mctx);
+ 
+     const int idx = n_outputs > 0;
+ 
+@@ -2316,7 +2321,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
+     }
+ 
+     if (graph_cache_max > 0) {
+-        graph_cache_select(ubatch);
++        graph_cache_select(ubatch, mctx);
+     }
+ 
+     auto * res = get_gf_res_prev();
+@@ -2380,7 +2385,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
+         }
+ 
+         gf_res_prev_active = res;
+-        graph_cache_key_active = graph_cache_key(ubatch, n_outputs);
++        graph_cache_key_active = graph_cache_key(ubatch, n_outputs, mctx);
+ 
+         if (trace) {
+             const int64_t t = ggml_trace_now_ns();
+diff --git a/src/llama-context.h b/src/llama-context.h
+index 99c123b..72cf040 100644
+--- a/src/llama-context.h
++++ b/src/llama-context.h
+@@ -522,7 +522,7 @@ private:
+     // graph cache: the graphs of the other recent ubatch shapes (e.g. the 1..n_draft+1 token batches of speculative
+     // decoding), each kept allocated by its own scheduler, a child of `sched` that allocates in the same compute buffers.
+     // switching to a cached shape swaps its graph and scheduler in, instead of building, splitting and allocating again.
+-    // LLAMA_GRAPH_CACHE=<n> sets the number of kept graphs besides the active one (default 8, 0 disables)
++    // LLAMA_GRAPH_CACHE=<n> sets the number of kept graphs besides the active one (default 16, 0 disables)
+     struct graph_cache_entry {
+         llm_graph_result_ptr   res;
+         ggml_backend_sched_ptr sched;
+@@ -538,10 +538,10 @@ private:
+     mutable int32_t n_graph_cache_hits = 0; // graphs restored from the cache
+     mutable int32_t n_graph_cache_new  = 0; // schedulers created for a new shape
+ 
+-    static uint64_t graph_cache_key(const llama_ubatch & ubatch, int32_t n_outputs);
++    static uint64_t graph_cache_key(const llama_ubatch & ubatch, int32_t n_outputs, const llama_memory_context_i * mctx);
+ 
+     // make the graph of this ubatch shape the active one (gf_res_prev, sched), keeping the previous active graph
+-    void graph_cache_select(const llama_ubatch & ubatch);
++    void graph_cache_select(const llama_ubatch & ubatch, const llama_memory_context_i * mctx);
+ 
+     // drop the cached graphs, e.g. when the previous graph results are reset
+     void graph_cache_clear();
+diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
+index 857a835..27ab148 100644
+--- a/src/llama-kv-cache.cpp
++++ b/src/llama-kv-cache.cpp
+@@ -3218,6 +3218,10 @@ const llama_ubatch & llama_kv_cache_context::get_ubatch() const {
+     return ubatches[i_cur];
+ }
+ 
++uint64_t llama_kv_cache_context::get_graph_cache_key() const {
++    return ((uint64_t) n_kv) ^ ((uint64_t) n_kv_rows << 24);
++}
++
+ uint32_t llama_kv_cache_context::get_n_kv() const {
+     return n_kv;
+ }
+diff --git a/src/llama-kv-cache.h b/src/llama-kv-cache.h
+index cf59966..d062ebb 100644
+--- a/src/llama-kv-cache.h
++++ b/src/llama-kv-cache.h
+@@ -427,6 +427,7 @@ public:
+ 
+     llama_memory_status  get_status() const override;
+     const llama_ubatch & get_ubatch() const override;
++    uint64_t             get_graph_cache_key() const override;
+ 
+     //
+     // llama_kv_cache_context specific API
+diff --git a/src/llama-memory-hybrid-idx.cpp b/src/llama-memory-hybrid-idx.cpp
+index a9cb7c7..82d8f88 100644
+--- a/src/llama-memory-hybrid-idx.cpp
++++ b/src/llama-memory-hybrid-idx.cpp
+@@ -643,6 +643,17 @@ llama_memory_status llama_memory_hybrid_idx_context::get_status() const {
+     return res;
+ }
+ 
++uint64_t llama_memory_hybrid_idx_context::get_graph_cache_key() const {
++    uint64_t k = llama_memory_hybrid_context::get_graph_cache_key();
++    if (kpool_track() && kpool_st != nullptr && i_kpool == i_cur) {
++        const uint32_t n_pool = get_n_kpool();
++        if (n_pool > 512u) {
++            k ^= (uint64_t) n_pool << 44;
++        }
++    }
++    return k;
++}
++
+ bool llama_memory_hybrid_idx_context::kpool_track() const {
+     // Derived from mem instead of being cached.
+     return mem != nullptr && mem->get_mem_idx() != nullptr && mem->get_kpool() > 0 && !ns_ubatch.empty();
+diff --git a/src/llama-memory-hybrid-idx.h b/src/llama-memory-hybrid-idx.h
+index c340b98..08b61be 100644
+--- a/src/llama-memory-hybrid-idx.h
++++ b/src/llama-memory-hybrid-idx.h
+@@ -196,6 +196,7 @@ public:
+     bool apply() override;
+ 
+     llama_memory_status get_status() const override;
++    uint64_t            get_graph_cache_key() const override;
+ 
+     //
+     // llama_memory_hybrid_idx_context specific API
+diff --git a/src/llama-memory-hybrid.cpp b/src/llama-memory-hybrid.cpp
+index a93e256..852eb3d 100644
+--- a/src/llama-memory-hybrid.cpp
++++ b/src/llama-memory-hybrid.cpp
+@@ -277,6 +277,10 @@ const llama_ubatch & llama_memory_hybrid_context::get_ubatch() const {
+     return ubatches[i_next];
+ }
+ 
++uint64_t llama_memory_hybrid_context::get_graph_cache_key() const {
++    return ctx_attn ? ctx_attn->get_graph_cache_key() : 0;
++}
++
+ const llama_kv_cache_context * llama_memory_hybrid_context::get_attn() const {
+     return static_cast<const llama_kv_cache_context *>(ctx_attn.get());
+ }
+diff --git a/src/llama-memory-hybrid.h b/src/llama-memory-hybrid.h
+index b4df21f..b535eb5 100644
+--- a/src/llama-memory-hybrid.h
++++ b/src/llama-memory-hybrid.h
+@@ -120,6 +120,7 @@ public:
+ 
+     llama_memory_status  get_status() const override;
+     const llama_ubatch & get_ubatch() const override;
++    uint64_t             get_graph_cache_key() const override;
+ 
+     //
+     // llama_memory_hybrid_context
+diff --git a/src/llama-memory.h b/src/llama-memory.h
+index 37d01ed..cb283f6 100644
+--- a/src/llama-memory.h
++++ b/src/llama-memory.h
+@@ -95,6 +95,10 @@ struct llama_memory_context_i {
+ 
+     // get the status of the memory context - used for error handling and checking if any updates would be applied
+     virtual llama_memory_status get_status() const = 0;
++
++    // optional key capturing memory-dependent graph shape dimensions (e.g. padded n_kv / n_kv_rows / n_pool)
++    // so the graph cache can keep graphs for different context depths without thrashing
++    virtual uint64_t get_graph_cache_key() const { return 0; }
+ };
+ 
+ using llama_memory_context_ptr = std::unique_ptr<llama_memory_context_i>;
+-- 
+2.50.1 (Apple Git-155)
+

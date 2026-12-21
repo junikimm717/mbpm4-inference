@@ -1,0 +1,36 @@
+{"label": "base", "task": "write", "temp": 0.0, "prompt_n": 52, "pp_tps": 143.5, "gen": 512, "tg_tps": 109.5, "draft_n": 459, "accepted": 343, "accept_rate": 0.747}
+{"label": "base", "task": "edit", "temp": 0.0, "prompt_n": 3119, "pp_tps": 507.2, "gen": 512, "tg_tps": 202.3, "draft_n": 550, "accepted": 482, "accept_rate": 0.876}
+{"label": "base", "task": "prose", "temp": 0.0, "prompt_n": 56, "pp_tps": 196.2, "gen": 512, "tg_tps": 93.8, "draft_n": 456, "accepted": 296, "accept_rate": 0.649}
+{"label": "base", "task": "think", "temp": 0.0, "prompt_n": 68, "pp_tps": 254.8, "gen": 512, "tg_tps": 93.2, "draft_n": 400, "accepted": 279, "accept_rate": 0.698}
+{"label": "base", "task": "write", "temp": 1.0, "prompt_n": 52, "pp_tps": 206.4, "gen": 512, "tg_tps": 104.4, "draft_n": 521, "accepted": 347, "accept_rate": 0.666}
+{"label": "base", "task": "edit", "temp": 1.0, "prompt_n": 3119, "pp_tps": 626.8, "gen": 512, "tg_tps": 160.3, "draft_n": 639, "accepted": 479, "accept_rate": 0.75}
+{"label": "base", "task": "prose", "temp": 1.0, "prompt_n": 56, "pp_tps": 180.2, "gen": 512, "tg_tps": 79.1, "draft_n": 558, "accepted": 261, "accept_rate": 0.468}
+{"label": "base", "task": "think", "temp": 1.0, "prompt_n": 68, "pp_tps": 227.7, "gen": 512, "tg_tps": 91.5, "draft_n": 400, "accepted": 271, "accept_rate": 0.677}
+{"label": "base", "main_tg_tps": 95.2, "mean_tg_tps": 116.8, "edit_tg_tps": 181.3}
+{"label": "base", "task": "write", "temp": 0.0, "prompt_n": 52, "pp_tps": 142.3, "gen": 512, "tg_tps": 107.6, "draft_n": 459, "accepted": 343, "accept_rate": 0.747}
+{"label": "base", "task": "edit", "temp": 0.0, "prompt_n": 3119, "pp_tps": 448.3, "gen": 512, "tg_tps": 197.9, "draft_n": 550, "accepted": 482, "accept_rate": 0.876}
+{"label": "base", "task": "prose", "temp": 0.0, "prompt_n": 56, "pp_tps": 219.4, "gen": 512, "tg_tps": 92.4, "draft_n": 456, "accepted": 296, "accept_rate": 0.649}
+{"label": "base", "task": "think", "temp": 0.0, "prompt_n": 68, "pp_tps": 246.7, "gen": 512, "tg_tps": 92.9, "draft_n": 400, "accepted": 279, "accept_rate": 0.698}
+{"label": "base", "task": "write", "temp": 1.0, "prompt_n": 52, "pp_tps": 221.6, "gen": 512, "tg_tps": 103.5, "draft_n": 521, "accepted": 347, "accept_rate": 0.666}
+{"label": "base", "task": "edit", "temp": 1.0, "prompt_n": 3119, "pp_tps": 622.2, "gen": 512, "tg_tps": 160.1, "draft_n": 639, "accepted": 479, "accept_rate": 0.75}
+{"label": "base", "task": "prose", "temp": 1.0, "prompt_n": 56, "pp_tps": 208.0, "gen": 512, "tg_tps": 77.6, "draft_n": 558, "accepted": 261, "accept_rate": 0.468}
+{"label": "base", "task": "think", "temp": 1.0, "prompt_n": 68, "pp_tps": 230.2, "gen": 512, "tg_tps": 90.5, "draft_n": 400, "accepted": 271, "accept_rate": 0.677}
+{"label": "base", "main_tg_tps": 94.1, "mean_tg_tps": 115.3, "edit_tg_tps": 179.0}
+{"label": "base", "task": "write", "temp": 0.0, "prompt_n": 52, "pp_tps": 154.0, "gen": 512, "tg_tps": 112.9, "draft_n": 459, "accepted": 343, "accept_rate": 0.747}
+{"label": "base", "task": "edit", "temp": 0.0, "prompt_n": 3119, "pp_tps": 528.5, "gen": 512, "tg_tps": 203.6, "draft_n": 550, "accepted": 482, "accept_rate": 0.876}
+{"label": "base", "task": "prose", "temp": 0.0, "prompt_n": 56, "pp_tps": 220.1, "gen": 512, "tg_tps": 96.2, "draft_n": 456, "accepted": 296, "accept_rate": 0.649}
+{"label": "base", "task": "think", "temp": 0.0, "prompt_n": 68, "pp_tps": 251.6, "gen": 512, "tg_tps": 96.3, "draft_n": 400, "accepted": 279, "accept_rate": 0.698}
+{"label": "base", "task": "write", "temp": 1.0, "prompt_n": 52, "pp_tps": 211.4, "gen": 512, "tg_tps": 106.1, "draft_n": 521, "accepted": 347, "accept_rate": 0.666}
+{"label": "base", "task": "edit", "temp": 1.0, "prompt_n": 3119, "pp_tps": 626.3, "gen": 512, "tg_tps": 163.8, "draft_n": 639, "accepted": 479, "accept_rate": 0.75}
+{"label": "base", "task": "prose", "temp": 1.0, "prompt_n": 56, "pp_tps": 205.8, "gen": 512, "tg_tps": 81.3, "draft_n": 558, "accepted": 261, "accept_rate": 0.468}
+{"label": "base", "task": "think", "temp": 1.0, "prompt_n": 68, "pp_tps": 255.0, "gen": 512, "tg_tps": 93.5, "draft_n": 400, "accepted": 271, "accept_rate": 0.677}
+{"label": "base", "main_tg_tps": 97.7, "mean_tg_tps": 119.2, "edit_tg_tps": 183.7}
+{"label": "base", "task": "write", "temp": 0.0, "prompt_n": 52, "pp_tps": 161.0, "gen": 512, "tg_tps": 113.4, "draft_n": 459, "accepted": 343, "accept_rate": 0.747}
+{"label": "base", "task": "edit", "temp": 0.0, "prompt_n": 3119, "pp_tps": 579.1, "gen": 512, "tg_tps": 196.2, "draft_n": 550, "accepted": 482, "accept_rate": 0.876}
+{"label": "base", "task": "prose", "temp": 0.0, "prompt_n": 56, "pp_tps": 224.1, "gen": 512, "tg_tps": 95.8, "draft_n": 456, "accepted": 296, "accept_rate": 0.649}
+{"label": "base", "task": "think", "temp": 0.0, "prompt_n": 68, "pp_tps": 231.9, "gen": 512, "tg_tps": 95.7, "draft_n": 400, "accepted": 279, "accept_rate": 0.698}
+{"label": "base", "task": "write", "temp": 1.0, "prompt_n": 52, "pp_tps": 213.0, "gen": 512, "tg_tps": 107.3, "draft_n": 521, "accepted": 347, "accept_rate": 0.666}
+{"label": "base", "task": "edit", "temp": 1.0, "prompt_n": 3119, "pp_tps": 629.0, "gen": 512, "tg_tps": 165.2, "draft_n": 639, "accepted": 479, "accept_rate": 0.75}
+{"label": "base", "task": "prose", "temp": 1.0, "prompt_n": 56, "pp_tps": 218.6, "gen": 512, "tg_tps": 81.6, "draft_n": 558, "accepted": 261, "accept_rate": 0.468}
+{"label": "base", "task": "think", "temp": 1.0, "prompt_n": 68, "pp_tps": 260.7, "gen": 512, "tg_tps": 94.3, "draft_n": 400, "accepted": 271, "accept_rate": 0.677}
+{"label": "base", "main_tg_tps": 98.0, "mean_tg_tps": 118.7, "edit_tg_tps": 180.7}

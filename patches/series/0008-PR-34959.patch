@@ -1,0 +1,51 @@
+From c17c9220ab08186483221749c703363f45e940b8 Mon Sep 17 00:00:00 2001
+From: x <x@x>
+Date: Fri, 18 Dec 2026 21:55:51 -0500
+Subject: [PATCH 8/8] PR #34959
+
+---
+ src/models/qwen4exp.cpp | 15 ++++++++++++---
+ 1 file changed, 12 insertions(+), 3 deletions(-)
+
+diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
+index 5cb5acc..e68fb53 100644
+--- a/src/models/qwen4exp.cpp
++++ b/src/models/qwen4exp.cpp
+@@ -5,6 +5,7 @@
+ 
+ #include <algorithm>
+ #include <cinttypes>
++#include <cstdlib>
+ #include <cstring>
+ 
+ // bad metadata must be catchable: GGML_ASSERT aborts the whole process
+@@ -891,15 +892,23 @@ public:
+ 
+     // tokens per cell list, 0 for the n_kv-wide mask: flash attention reads only the listed rows, so the other
+     // sequences of a unified cache cost nothing
+-    // with few tokens per sequence (decode, drafts) each token has its own list, a prompt shares one list per 8 tokens,
+-    // the query tile of the flash attention kernels
++    // with few tokens per sequence (decode, drafts) each token has its own list, a prompt shares one list per 2 tokens
++    // in a shared list each token computes over the picks of both tokens, and the pair loads the rows they share once
+     // every graph takes the lists, at any cache size: a graph of another shape replaces the reserved allocation, and
+     // the growing graphs of a prompt then re-plan it at every ubatch
+     static uint32_t sel_group(const llama_cparams & cparams, const llama_ubatch & ubatch) {
+         if (!cparams.flash_attn || !cparams.fused_kv_rows || !cparams.fused_top_k_mask) {
+             return 0;
+         }
+-        return ubatch.n_tokens <= 8*ubatch.n_seqs_unq && ubatch.n_tokens <= 64 ? 1 : 8;
++        if (ubatch.n_tokens <= 8*ubatch.n_seqs_unq && ubatch.n_tokens <= 64) {
++            return 1;
++        }
++        // TODO: temporary, to measure the prompt group size on other devices; remove before merge
++        static const char * LLAMA_KV_ROWS_GROUP = getenv("LLAMA_KV_ROWS_GROUP");
++        if (LLAMA_KV_ROWS_GROUP) {
++            return (uint32_t) std::max(1, atoi(LLAMA_KV_ROWS_GROUP));
++        }
++        return 2;
+     }
+ 
+     ggml_tensor * k_idxs        = nullptr; // I64 [n_tokens]
+-- 
+2.50.1 (Apple Git-155)
+

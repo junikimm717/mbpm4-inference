@@ -1,0 +1,129 @@
+From d536dca4ab1a08f7ed33923d4028f381a18e2a39 Mon Sep 17 00:00:00 2001
+From: Juni Kim <junikimm717@gmail.com>
+Date: Sun, 20 Dec 2026 09:27:13 -0500
+Subject: [PATCH 41/42] qwen4exp : async prefetch target token_embd rows
+ alongside PLE (LLAMA_QWEN4_TOK_EMBD_PREFETCH)
+
+Enqueues drafted token_embd.weight rows onto the existing background
+ple_prefetch_worker (row = -1) so target set_inputs never takes cold
+~150-250 us SSD page faults on drafted tokens without adding RAM pressure.
+Kill switch: LLAMA_QWEN4_TOK_EMBD_PREFETCH=0. 100% bit-identical.
+---
+ src/models/qwen4exp.cpp | 74 ++++++++++++++++++++++++++++++-----------
+ 1 file changed, 55 insertions(+), 19 deletions(-)
+
+diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
+index 627a714..5bc6435 100644
+--- a/src/models/qwen4exp.cpp
++++ b/src/models/qwen4exp.cpp
+@@ -2144,16 +2144,29 @@ private:
+             }
+             llama_prefetch(llama_memory_ranges(local_ranges.begin(), local_ranges.begin() + n));
+ 
+-            if (do_fill && cache_local && base_local && stride_local > 0) {
+-                GGML_ASSERT(cache_local->row_bytes == stride_local);
+-                if (scratch.size() < stride_local) {
+-                    scratch.resize(stride_local);
++            for (size_t i = 0; i < n; ++i) {
++                if (stop_flag.load(std::memory_order_relaxed)) {
++                    return;
++                }
++                const int32_t row = local[i].row;
++                if (row < 0) {
++                    // Advisory fault-in for non-cached host tables (e.g. token_embd.weight rows).
++                    const auto * p = (const volatile uint8_t *) local[i].range.addr;
++                    const size_t sz = local[i].range.size;
++                    if (p != nullptr && sz > 0) {
++                        volatile uint8_t sink = p[0];
++                        if (sz > 1) {
++                            sink ^= p[sz - 1];
++                        }
++                        (void) sink;
++                    }
++                    continue;
+                 }
+-                for (size_t i = 0; i < n; ++i) {
+-                    if (stop_flag.load(std::memory_order_relaxed)) {
+-                        return;
++                if (do_fill && cache_local && base_local && stride_local > 0) {
++                    GGML_ASSERT(cache_local->row_bytes == stride_local);
++                    if (scratch.size() < stride_local) {
++                        scratch.resize(stride_local);
+                     }
+-                    const int32_t row = local[i].row;
+                     // Fault and copy the row outside cache->mtx so disk I/O never blocks the main thread.
+                     std::memcpy(scratch.data(), base_local + (size_t) row * stride_local, stride_local);
+                     std::lock_guard<std::mutex> lock(cache_local->mtx);
+@@ -2235,35 +2248,58 @@ void llama_model_qwen4exp::prefetch_next(const llama_memory_i * mem, llama_seq_i
+         n_miss = n;
+     }
+ 
+-    if (n_miss > 0) {
++    static const bool tok_pf_enabled = [] {
++        const char * env = std::getenv("LLAMA_QWEN4_TOK_EMBD_PREFETCH");
++        return env == nullptr || *env == '\0' || std::atoi(env) != 0;
++    }();
++    const bool do_tok_pf = async_enabled && tok_pf_enabled &&
++            tok_embd != nullptr && tok_embd->data != nullptr &&
++            tok_embd->buffer != nullptr && ggml_backend_buffer_is_host(tok_embd->buffer);
++    const size_t n_tok_pf = do_tok_pf ? (size_t) (n_tokens - i0) : 0;
++
++    if (n_miss > 0 || n_tok_pf > 0) {
+         if (async_enabled) {
+             if (ple->data && ple->buffer && ggml_backend_buffer_is_host(ple->buffer)) {
+                 GGML_ASSERT(ggml_is_matrix(ple));
+ 
+                 const size_t row_bytes = ggml_row_size(ple->type, ple->ne[0]);
+                 const auto * base      = (const char *) ple->data;
++                const size_t n_items   = n_miss + n_tok_pf;
+ 
+                 ple_prefetch_worker::item stack_items[STACK_CAP];
+                 std::vector<ple_prefetch_worker::item> heap_items;
+                 ple_prefetch_worker::item * items = stack_items;
+-                if (n_miss > STACK_CAP) {
+-                    heap_items.resize(n_miss);
++                if (n_items > STACK_CAP) {
++                    heap_items.resize(n_items);
+                     items = heap_items.data();
+                 }
+ 
++                size_t out_i = 0;
++                if (do_tok_pf) {
++                    const size_t tok_rb   = ggml_row_size(tok_embd->type, tok_embd->ne[0]);
++                    const auto * tok_base = (const char *) tok_embd->data;
++                    for (int32_t i = i0; i < n_tokens; ++i) {
++                        const int32_t tok = tokens[i];
++                        if (tok >= 0 && tok < tok_embd->ne[1]) {
++                            items[out_i++] = { { tok_base + (size_t) tok * tok_embd->nb[1], tok_rb }, -1 };
++                        }
++                    }
++                }
+                 for (size_t i = 0; i < n_miss; ++i) {
+                     GGML_ASSERT(rows[i] >= 0 && rows[i] < ple->ne[1]);
+-                    items[i] = { { base + (size_t) rows[i] * ple->nb[1], row_bytes }, rows[i] };
++                    items[out_i++] = { { base + (size_t) rows[i] * ple->nb[1], row_bytes }, rows[i] };
+                 }
+ 
+-                std::call_once(ple_prefetcher_once, [this]() {
+-                    ple_prefetcher = std::make_unique<ple_prefetch_worker>();
+-                });
+-                ple_prefetcher->enqueue(
+-                        items, n_miss, (const uint8_t *) ple->data, ple->nb[1], cache,
+-                        qwen4exp_ple_prefetch_cache_enabled());
++                if (out_i > 0) {
++                    std::call_once(ple_prefetcher_once, [this]() {
++                        ple_prefetcher = std::make_unique<ple_prefetch_worker>();
++                    });
++                    ple_prefetcher->enqueue(
++                            items, out_i, (const uint8_t *) ple->data, ple->nb[1], cache,
++                            qwen4exp_ple_prefetch_cache_enabled());
++                }
+             }
+-        } else {
++        } else if (n_miss > 0) {
+             llama_prefetch_rows(ple, rows, n_miss);
+         }
+     }
+-- 
+2.50.1 (Apple Git-155)
+

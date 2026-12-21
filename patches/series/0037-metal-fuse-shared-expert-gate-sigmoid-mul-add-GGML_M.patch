@@ -1,0 +1,425 @@
+From 9c1d7cf69e9dde6fe95d0b0440adc8a632747adb Mon Sep 17 00:00:00 2001
+From: Juni Kim <junikimm717@gmail.com>
+Date: Sun, 20 Dec 2026 08:44:25 -0500
+Subject: [PATCH 37/42] metal : fuse shared-expert gate + sigmoid + mul + add
+ (GGML_METAL_NO_FUSE_SHEXP_GATE)
+
+---
+ ggml/src/ggml-metal/ggml-metal-device.cpp |  21 +++++
+ ggml/src/ggml-metal/ggml-metal-device.h   |   1 +
+ ggml/src/ggml-metal/ggml-metal-fusion.cpp | 107 +++++++++++++++++++++-
+ ggml/src/ggml-metal/ggml-metal-fusion.h   |   1 +
+ ggml/src/ggml-metal/ggml-metal-impl.h     |  20 ++++
+ ggml/src/ggml-metal/ggml-metal-ops.cpp    |  72 +++++++++++++++
+ ggml/src/ggml-metal/kernels/moe.metal     |  72 +++++++++++++++
+ 7 files changed, 292 insertions(+), 2 deletions(-)
+
+diff --git a/ggml/src/ggml-metal/ggml-metal-device.cpp b/ggml/src/ggml-metal/ggml-metal-device.cpp
+index 03b24aa..971a22f 100644
+--- a/ggml/src/ggml-metal/ggml-metal-device.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-device.cpp
+@@ -2079,6 +2079,27 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_moe_down(ggml_me
+     return ggml_metal_library_get_pipeline_moe_ffn(lib, "down", type, nr, nsg);
+ }
+ 
++ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_shexp_gate_add(ggml_metal_library_t lib, int nsg) {
++    const char * base = "kernel_shexp_gate_add_f32";
++
++    char name[256];
++    snprintf(name, sizeof(name), "%s_nsg=%d", base, nsg);
++
++    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
++    if (!res.pipeline) {
++        ggml_metal_cv_t cv = ggml_metal_cv_init();
++        ggml_metal_cv_set_int16(cv, (int16_t) nsg, FC_SHEXP_GATE + 0);
++
++        res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
++
++        ggml_metal_cv_free(cv);
++    }
++
++    res.nsg = nsg;
++
++    return res;
++}
++
+ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext_pad(
+         ggml_metal_library_t lib,
+         const struct ggml_tensor * op,
+diff --git a/ggml/src/ggml-metal/ggml-metal-device.h b/ggml/src/ggml-metal/ggml-metal-device.h
+index 01a70c9..46be21e 100644
+--- a/ggml/src/ggml-metal/ggml-metal-device.h
++++ b/ggml/src/ggml-metal/ggml-metal-device.h
+@@ -168,6 +168,7 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_topk_moe
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_moe_reduce        (ggml_metal_library_t lib, int32_t n_expert_used);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_moe_gate_up       (ggml_metal_library_t lib, enum ggml_type type, int nr, int nsg);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_moe_down          (ggml_metal_library_t lib, enum ggml_type type, int nr, int nsg);
++struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_shexp_gate_add    (ggml_metal_library_t lib, int nsg);
+ 
+ // fused MoE kernels (kernels/moe.metal): read IQ tables directly from constant memory (0 shmem; kill switch GGML_METAL_MOE_CONST=0)
+ bool ggml_metal_moe_ffn_use_const(enum ggml_type type);
+diff --git a/ggml/src/ggml-metal/ggml-metal-fusion.cpp b/ggml/src/ggml-metal/ggml-metal-fusion.cpp
+index b7085c6..e21323c 100644
+--- a/ggml/src/ggml-metal/ggml-metal-fusion.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-fusion.cpp
+@@ -1963,6 +1963,106 @@ static bool ggml_metal_fusion_check_mul_mat_add(
+         (add->data == res->data || !ggml_metal_fusion_overlap(add, res));
+ }
+ 
++// MUL_MAT (f32 [K, 1]) + UNARY(SIGMOID) + MUL (shexp, sig) + ADD (moe_out, gated)
++// fuses the shared-expert gating epilogue into a single pass with 0 intermediates
++static bool ggml_metal_fusion_check_shexp_gate_add(
++        const ggml_metal_fusion       * fusion,
++        const ggml_tensor * const     * nodes,
++        const ggml_cgraph             * gf,
++        const int                     * node_idxs,
++              int                       idx,
++              ggml_metal_fusion_mode    mode) {
++    GGML_UNUSED(fusion);
++    GGML_UNUSED(node_idxs);
++    GGML_UNUSED(idx);
++
++    static const bool disabled = ggml_metal_fusion_env_disabled("GGML_METAL_NO_FUSE_SHEXP_GATE");
++    if (disabled) {
++        return false;
++    }
++
++    const ggml_tensor * mm  = nodes[0];
++    const ggml_tensor * sig = nodes[1];
++    const ggml_tensor * mul = nodes[2];
++    const ggml_tensor * add = nodes[3];
++
++    if (ggml_get_src_scale(mm, 0) != nullptr ||
++        ggml_get_unary_op(sig) != GGML_UNARY_OP_SIGMOID || sig->src[0] != mm || sig->src[1] != nullptr ||
++        (mul->src[0] == sig) == (mul->src[1] == sig) ||
++        (add->src[0] == mul) == (add->src[1] == mul)) {
++        return false;
++    }
++
++    const ggml_tensor * w       = mm->src[0];
++    const ggml_tensor * x       = mm->src[1];
++    const ggml_tensor * shexp   = mul->src[0] == sig ? mul->src[1] : mul->src[0];
++    const ggml_tensor * moe_out = add->src[0] == mul ? add->src[1] : add->src[0];
++
++    if (!w || !x || !shexp || !moe_out) {
++        return false;
++    }
++
++    if (w->ne[0] <= 0 || w->ne[0] % 4 != 0 || w->ne[1] != 1 || w->ne[2] != 1 || w->ne[3] != 1 ||
++        x->ne[0] != w->ne[0] ||
++        shexp->ne[0] <= 0 || shexp->ne[0] % 4 != 0) {
++        return false;
++    }
++
++    if (mm->type != GGML_TYPE_F32 || sig->type != GGML_TYPE_F32 || mul->type != GGML_TYPE_F32 ||
++        !ggml_metal_fusion_f32_rows(w) || !ggml_metal_fusion_f32_rows(x) ||
++        !ggml_metal_fusion_f32_rows(shexp) || !ggml_metal_fusion_f32_rows(moe_out) ||
++        !ggml_metal_fusion_f32_rows(add)) {
++        return false;
++    }
++
++    if (ggml_is_transposed(w) || ggml_is_transposed(x) ||
++        ggml_is_transposed(shexp) || ggml_is_transposed(moe_out) || ggml_is_transposed(add)) {
++        return false;
++    }
++
++    if (mm->ne[0] != 1 || mm->ne[1] != x->ne[1] || mm->ne[2] != x->ne[2] || mm->ne[3] != x->ne[3] ||
++        !ggml_are_same_shape(sig, mm) ||
++        shexp->ne[1] != x->ne[1] || shexp->ne[2] != x->ne[2] || shexp->ne[3] != x->ne[3] ||
++        !ggml_are_same_shape(mul, shexp) || !ggml_are_same_shape(moe_out, shexp) || !ggml_are_same_shape(add, shexp)) {
++        return false;
++    }
++
++    // float4 vectorized access: 16-byte strides on dims 1..3
++    for (const ggml_tensor * t : { w, x, shexp, moe_out, add }) {
++        for (int d = 1; d < GGML_MAX_DIMS; ++d) {
++            if (t->nb[d] % 16 != 0) {
++                return false;
++            }
++        }
++    }
++
++    if (!ggml_metal_fusion_elidable(gf, mm, sig) ||
++        !ggml_metal_fusion_elidable(gf, sig, mul) ||
++        !ggml_metal_fusion_elidable(gf, mul, add)) {
++        return false;
++    }
++
++    if (mode == GGML_METAL_FUSION_FULL) {
++        for (const ggml_tensor * t : { w, x, shexp, moe_out, add }) {
++            if (!ggml_metal_fusion_aligned16(t)) {
++                return false;
++            }
++        }
++        // dst may not overlap w or x; it may overlap shexp or moe_out only as an exact in-place alias
++        if (ggml_metal_fusion_overlap(add, w) || ggml_metal_fusion_overlap(add, x)) {
++            return false;
++        }
++        if (ggml_metal_fusion_overlap(add, shexp) && (add->data != shexp->data || !ggml_are_same_layout(add, shexp))) {
++            return false;
++        }
++        if (ggml_metal_fusion_overlap(add, moe_out) && (add->data != moe_out->data || !ggml_are_same_layout(add, moe_out))) {
++            return false;
++        }
++    }
++
++    return true;
++}
++
+ // ---- patterns ------------------------------------------------------------
+ 
+ static const std::vector<ggml_op> ops_norm_mul         = { GGML_OP_NORM, GGML_OP_MUL };
+@@ -2071,6 +2171,8 @@ static const std::vector<ggml_op> ops_gdn_store_norm_3 = {
+     GGML_OP_CPY, GGML_OP_CPY, GGML_OP_CPY, GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_UNARY, GGML_OP_MUL };
+ static const std::vector<ggml_op> ops_gdn_store_norm_4 = {
+     GGML_OP_CPY, GGML_OP_CPY, GGML_OP_CPY, GGML_OP_CPY, GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_UNARY, GGML_OP_MUL };
++static const std::vector<ggml_op> ops_shexp_gate_add = {
++    GGML_OP_MUL_MAT, GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_ADD };
+ 
+ static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
+     { GGML_METAL_FUSION_NORM_MUL,     ops_norm_mul,         {}, false, ggml_metal_fusion_check_norm },
+@@ -2150,6 +2252,7 @@ static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
+     { GGML_METAL_FUSION_GDN_STORE_NORM, ops_gdn_store_norm_2, {},        true, ggml_metal_fusion_check_gdn_store_norm },
+     { GGML_METAL_FUSION_GDN_STORE_NORM, ops_gdn_store_norm_3, {},        true, ggml_metal_fusion_check_gdn_store_norm },
+     { GGML_METAL_FUSION_GDN_STORE_NORM, ops_gdn_store_norm_4, {},        true, ggml_metal_fusion_check_gdn_store_norm },
++    { GGML_METAL_FUSION_SHEXP_GATE_ADD, ops_shexp_gate_add,   {},        true, ggml_metal_fusion_check_shexp_gate_add },
+ };
+ 
+ // ---- alloc deps -----------------------------------------------------------
+@@ -2207,7 +2310,7 @@ void ggml_metal_fusion_add_alloc_deps(
+         for (int k = 0; k < (int) idxs.size(); ++k) {
+             const ggml_op op = gf->nodes[idxs[k]]->op;
+             if (op != GGML_OP_UNARY && op != GGML_OP_SCALE && op != GGML_OP_CONCAT && op != GGML_OP_ADD && op != GGML_OP_RMS_NORM &&
+-                op != GGML_OP_CONT && op != GGML_OP_GET_ROWS && op != GGML_OP_CPY) {
++                op != GGML_OP_CONT && op != GGML_OP_GET_ROWS && op != GGML_OP_CPY && op != GGML_OP_MUL_MAT) {
+                 continue;
+             }
+             int n = 1;
+@@ -2217,7 +2320,7 @@ void ggml_metal_fusion_add_alloc_deps(
+                             fusion->id != GGML_METAL_FUSION_GDN_GATE &&
+                             fusion->id != GGML_METAL_FUSION_RMS_NORM_GATE &&
+                             fusion->id != GGML_METAL_FUSION_GDN_CONV_HIST && fusion->id != GGML_METAL_FUSION_GDN_GATE_REP &&
+-                            fusion->id != GGML_METAL_FUSION_GDN_STORE_NORM)) {
++                            fusion->id != GGML_METAL_FUSION_GDN_STORE_NORM && fusion->id != GGML_METAL_FUSION_SHEXP_GATE_ADD)) {
+                 continue;
+             }
+             ggml_tensor * last = gf->nodes[idxs[k + n - 1]];
+diff --git a/ggml/src/ggml-metal/ggml-metal-fusion.h b/ggml/src/ggml-metal/ggml-metal-fusion.h
+index 750e6a5..23aad32 100644
+--- a/ggml/src/ggml-metal/ggml-metal-fusion.h
++++ b/ggml/src/ggml-metal/ggml-metal-fusion.h
+@@ -55,6 +55,7 @@ typedef enum ggml_metal_fusion_id {
+     GGML_METAL_FUSION_GDN_CONV_HIST,  // GET_ROWS + CONCAT + CONT + SSM_CONV + SILU + 2x (RMS_NORM + SCALE) + CPY (replay gdn conv + history)
+     GGML_METAL_FUSION_GDN_GATE_REP,   // ADD + SOFTPLUS + MUL + SIGMOID + GATED_DELTA_NET (replay) + CPY, gates written out
+     GGML_METAL_FUSION_GDN_STORE_NORM, // n x CPY + RMS_NORM + MUL + SIGMOID + MUL (pending gdn input stores + gated norm)
++    GGML_METAL_FUSION_SHEXP_GATE_ADD, // MUL_MAT (f32 [K, 1]) + SIGMOID + MUL + ADD (shared expert gate + residual)
+ } ggml_metal_fusion_id;
+ 
+ struct ggml_metal_fusion; // defined in ggml-metal-fusion.cpp
+diff --git a/ggml/src/ggml-metal/ggml-metal-impl.h b/ggml/src/ggml-metal/ggml-metal-impl.h
+index 215e166..f16dfe4 100644
+--- a/ggml/src/ggml-metal/ggml-metal-impl.h
++++ b/ggml/src/ggml-metal/ggml-metal-impl.h
+@@ -146,6 +146,7 @@
+ #define FC_MOE_FFN                     2700
+ #define FC_GDN_R2                      3100 // gdn layer body fusions, round 2 (3100-3199)
+ #define FC_MUL_MV_Q1_LUT               3300 // LUT-based Q1_0 matmul for B = 1..8
++#define FC_SHEXP_GATE                  3400 // fused shared-expert gate + sigmoid + mul + add
+ 
+ // op-specific constants
+ #define OP_FLASH_ATTN_EXT_NQPSG 8
+@@ -1135,6 +1136,25 @@ typedef struct {
+     uint64_t nbd[GGML_METAL_GDN_STORE_MAX][4]; // dst strides
+ } ggml_metal_kargs_gdn_store_norm;
+ 
++// fused shared-expert gate + sigmoid + mul + add (GGML_METAL_FUSION_SHEXP_GATE_ADD):
++//   dst[:, t] = moe_out[:, t] + shexp[:, t] * sigmoid(dot(w, x[:, t]))
++typedef struct {
++    int32_t  k4;   // w->ne[0] / 4 (gate dot length in float4s)
++    int32_t  d4;   // shexp->ne[0] / 4 (output vector length in float4s)
++    uint64_t nb11; // x [K, nt, ne12, ne13] strides
++    uint64_t nb12;
++    uint64_t nb13;
++    uint64_t nb21; // shexp [D, nt, ne12, ne13] strides
++    uint64_t nb22;
++    uint64_t nb23;
++    uint64_t nb31; // moe_out [D, nt, ne12, ne13] strides
++    uint64_t nb32;
++    uint64_t nb33;
++    uint64_t nb1;  // dst [D, nt, ne12, ne13] strides
++    uint64_t nb2;
++    uint64_t nb3;
++} ggml_metal_kargs_shexp_gate_add;
++
+ typedef struct {
+     int32_t  ne00;
+     int32_t  ne01;
+diff --git a/ggml/src/ggml-metal/ggml-metal-ops.cpp b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+index 9043af1..ccf307f 100644
+--- a/ggml/src/ggml-metal/ggml-metal-ops.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+@@ -3287,9 +3287,81 @@ static void ggml_metal_op_mul_mat_scale(ggml_metal_op_t ctx, const ggml_tensor *
+     ggml_metal_encoder_dispatch_threadgroups(enc, op->ne[1], op->ne[2]*op->ne[3], 1, nth, 1, 1);
+ }
+ 
++static int ggml_metal_op_shexp_gate_add(ggml_metal_op_t ctx, int idx) {
++    ggml_metal_library_t lib = ctx->lib;
++    ggml_metal_encoder_t enc = ctx->enc;
++
++    const ggml_tensor * mm  = ctx->node(idx + 0);
++    const ggml_tensor * sig = ctx->node(idx + 1);
++    const ggml_tensor * mul = ctx->node(idx + 2);
++    const ggml_tensor * add = ctx->node(idx + 3);
++
++    const ggml_tensor * w       = mm->src[0];
++    const ggml_tensor * x       = mm->src[1];
++    const ggml_tensor * shexp   = mul->src[0] == sig ? mul->src[1] : mul->src[0];
++    const ggml_tensor * moe_out = add->src[0] == mul ? add->src[1] : add->src[0];
++
++    const int32_t k4 = (int32_t) (w->ne[0] / 4);
++    const int32_t d4 = (int32_t) (shexp->ne[0] / 4);
++    const int32_t n4 = std::max(k4, d4);
++
++    int nsg = 8;
++    while (nsg > 1 && nsg * 32 > n4) {
++        nsg /= 2;
++    }
++
++    auto pipeline = ggml_metal_library_get_pipeline_shexp_gate_add(lib, nsg);
++    while (nsg > 1 && ggml_metal_pipeline_max_theads_per_threadgroup(pipeline) < nsg * 32) {
++        nsg /= 2;
++        pipeline = ggml_metal_library_get_pipeline_shexp_gate_add(lib, nsg);
++    }
++
++    ggml_metal_kargs_shexp_gate_add args = {
++        /*.k4   =*/ k4,
++        /*.d4   =*/ d4,
++        /*.nb11 =*/ x->nb[1],
++        /*.nb12 =*/ x->nb[2],
++        /*.nb13 =*/ x->nb[3],
++        /*.nb21 =*/ shexp->nb[1],
++        /*.nb22 =*/ shexp->nb[2],
++        /*.nb23 =*/ shexp->nb[3],
++        /*.nb31 =*/ moe_out->nb[1],
++        /*.nb32 =*/ moe_out->nb[2],
++        /*.nb33 =*/ moe_out->nb[3],
++        /*.nb1  =*/ add->nb[1],
++        /*.nb2  =*/ add->nb[2],
++        /*.nb3  =*/ add->nb[3],
++    };
++
++    ggml_metal_encoder_set_pipeline(enc, pipeline);
++    ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
++    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(w),       1);
++    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(x),       2);
++    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(shexp),   3);
++    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(moe_out), 4);
++    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(add),     5);
++
++    ggml_metal_encoder_dispatch_threadgroups(enc, x->ne[1], x->ne[2], x->ne[3], 32, nsg, 1);
++
++    if (ggml_metal_fusion_info_debug(ctx->finfo) > 1) {
++        GGML_LOG_DEBUG("%s: fuse: MUL_MAT + SIGMOID + MUL + ADD (shexp gate)\n", __func__);
++    }
++
++    return 4;
++}
++
+ static int ggml_metal_op_mul_mat_impl(ggml_metal_op_t ctx, int idx) {
+     ggml_tensor * op = ctx->node(idx);
+ 
++    if (ctx->use_fusion()) {
++        int n = 1;
++        const ggml_metal_fusion * fusion = ctx->can_fuse(idx, GGML_METAL_FUSION_FULL, &n);
++        if (fusion && ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_SHEXP_GATE_ADD) {
++            ctx->count_fusions(fusion);
++            return ggml_metal_op_shexp_gate_add(ctx, idx);
++        }
++    }
++
+     ggml_metal_library_t lib = ctx->lib;
+     ggml_metal_encoder_t enc = ctx->enc;
+ 
+diff --git a/ggml/src/ggml-metal/kernels/moe.metal b/ggml/src/ggml-metal/kernels/moe.metal
+index c600447..9e84d0e 100644
+--- a/ggml/src/ggml-metal/kernels/moe.metal
++++ b/ggml/src/ggml-metal/kernels/moe.metal
+@@ -418,3 +418,75 @@ template [[host_name("kernel_moe_down_iq2_s_nr4")]]   kernel kernel_moe_down_t k
+ template [[host_name("kernel_moe_down_iq3_xxs_nr1")]] kernel kernel_moe_down_t kernel_moe_down<moe_iq3_xxs, 1>;
+ template [[host_name("kernel_moe_down_iq3_xxs_nr2")]] kernel kernel_moe_down_t kernel_moe_down<moe_iq3_xxs, 2>;
+ template [[host_name("kernel_moe_down_iq3_xxs_nr4")]] kernel kernel_moe_down_t kernel_moe_down<moe_iq3_xxs, 4>;
++
++constant short FC_shexp_nsg [[function_constant(FC_SHEXP_GATE + 0)]];
++
++// fused shared-expert gate + sigmoid + mul + add (GGML_METAL_FUSION_SHEXP_GATE_ADD):
++//   dst[:, t] = moe_out[:, t] + shexp[:, t] * sigmoid(dot(w, x[:, t]))
++// grid: (nt, ne12, ne13), threadgroup: (32, NSG, 1)
++kernel void kernel_shexp_gate_add_f32(
++        constant ggml_metal_kargs_shexp_gate_add & args,
++        device const char * src_w,
++        device const char * src_x,
++        device const char * src_shexp,
++        device const char * src_moe,
++        device       char * dst,
++        uint3  tgpig[[threadgroup_position_in_grid]],
++        ushort tiisg[[thread_index_in_simdgroup]],
++        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
++    const short NSG = FC_shexp_nsg;
++    const int   nth = (int) NSG * 32;
++    const int   tid = (int) sgitg * 32 + (int) tiisg;
++
++    const uint64_t i1 = tgpig.x;
++    const uint64_t i2 = tgpig.y;
++    const uint64_t i3 = tgpig.z;
++
++    device const float4 * w4     = (device const float4 *) src_w;
++    device const float4 * x4     = (device const float4 *) (src_x     + i1*args.nb11 + i2*args.nb12 + i3*args.nb13);
++    device const float4 * shexp4 = (device const float4 *) (src_shexp + i1*args.nb21 + i2*args.nb22 + i3*args.nb23);
++    device const float4 * moe4   = (device const float4 *) (src_moe   + i1*args.nb31 + i2*args.nb32 + i3*args.nb33);
++    device       float4 * dst4   = (device       float4 *) (dst       + i1*args.nb1  + i2*args.nb2  + i3*args.nb3);
++
++    // Pass 1: dot(w, x[:, t])
++    float4 acc = float4(0.0f);
++    for (int i = tid; i < args.k4; i += nth) {
++        acc = fma(w4[i], x4[i], acc);
++    }
++    const float sum = simd_sum((acc.x + acc.y) + (acc.z + acc.w));
++
++    threadgroup float buf[32];
++    if (NSG > 1) {
++        if (tiisg == 0) {
++            buf[sgitg] = sum;
++        }
++    }
++
++    // Overlap the first two float4 loads of shexp & moe_out with the barrier + sigmoid
++    const bool has0 = tid < args.d4;
++    const bool has1 = (tid + nth) < args.d4;
++    const float4 s0 = has0 ? shexp4[tid]       : float4(0.0f);
++    const float4 m0 = has0 ? moe4  [tid]       : float4(0.0f);
++    const float4 s1 = has1 ? shexp4[tid + nth] : float4(0.0f);
++    const float4 m1 = has1 ? moe4  [tid + nth] : float4(0.0f);
++
++    float g;
++    if (NSG > 1) {
++        threadgroup_barrier(mem_flags::mem_threadgroup);
++        const float v = (tiisg < (ushort) NSG) ? buf[tiisg] : 0.0f;
++        g = 1.0f / (1.0f + exp(-simd_sum(v)));
++    } else {
++        g = 1.0f / (1.0f + exp(-sum));
++    }
++
++    // Pass 2: fma(shexp, g, moe_out) -> dst
++    if (has0) {
++        dst4[tid] = fma(s0, g, m0);
++    }
++    if (has1) {
++        dst4[tid + nth] = fma(s1, g, m1);
++    }
++    for (int i = tid + 2*nth; i < args.d4; i += nth) {
++        dst4[i] = fma(shexp4[i], g, moe4[i]);
++    }
++}
+-- 
+2.50.1 (Apple Git-155)
+

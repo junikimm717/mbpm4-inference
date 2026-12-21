@@ -1,0 +1,325 @@
+From 17e017d25af9d16682b08d96baf0b0c3a08c34c8 Mon Sep 17 00:00:00 2001
+From: Juni Kim <junikimm717@gmail.com>
+Date: Sun, 20 Dec 2026 05:57:27 -0500
+Subject: [PATCH 27/31] qwen4exp : MTP process() KV-only short-circuit
+ (LLAMA_MTP_KV_ONLY)
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+For qwen4exp's single MTP layer (n_layer_nextn == 1), catch-up batches from
+common_speculative_impl_draft_mtp::process() have n_outputs == 0 and never
+read attention output, FFN output, h_nextn, or logits — only the KV cache
+and QSA indexer raw/pooled K writes are observed by subsequent draft steps.
+
+When n_outputs == 0 (and not embeddings / unmasked h_nextn / layer_inp /
+graph_reserve), short-circuit graph_mtp after updating K/V and QSA indexer
+K/pooled caches, skipping wq, indexer Q/scoring/top-k, flash attention, wo,
+hc_combine, the 8-expert MoE FFN, hc_head, lm_head, and backend sampling, as
+well as CPU prefix_mask / pool_* input setup. Bit-identical KV/indexer state.
+Off: LLAMA_MTP_KV_ONLY=0
+---
+ src/models/models.h     |  12 ++-
+ src/models/qwen4exp.cpp | 183 ++++++++++++++++++++++++++++++++--------
+ 2 files changed, 160 insertions(+), 35 deletions(-)
+
+diff --git a/src/models/models.h b/src/models/models.h
+index f068d95..6927a4b 100644
+--- a/src/models/models.h
++++ b/src/models/models.h
+@@ -3280,6 +3280,16 @@ struct llama_model_qwen4exp : public llama_model_base {
+                     ggml_tensor * inp_pos,
+                             int   il);
+ 
++        // KV-only attention path for single-layer MTP catch-up batches with n_outputs == 0:
++        // updates attention K/V and QSA indexer K/pooled caches without running Q, QSA scoring, or attention
++        void build_layer_attn_kv_only(
++              llm_graph_input_attn_kv * inp_attn,
++  const llama_memory_hybrid_idx_context * mctx_hyb,
++          llm_graph_input_kpool * inp_kpool,
++                    ggml_tensor * cur,
++                    ggml_tensor * inp_pos,
++                            int   il);
++
+         // dense self-attention over the cells the QSA mask keeps, or over the per-token lists of sel_rows
+         ggml_tensor * build_attn_qsa(
+         llm_graph_input_attn_kv * inp,
+@@ -3293,7 +3303,7 @@ struct llama_model_qwen4exp : public llama_model_base {
+                             int   il);
+ 
+         // the QSA layers share one set of k-pool inputs, see llama_memory_hybrid_idx
+-        llm_graph_input_kpool * build_inp_kpool(const llama_memory_hybrid_idx_context * mctx_hyb);
++        llm_graph_input_kpool * build_inp_kpool(const llama_memory_hybrid_idx_context * mctx_hyb, bool kv_only = false);
+ 
+         // without memory: the ubatch holds the whole sequence, the cells are its tokens
+         llm_graph_input_kpool * build_inp_kpool_no_mem();
+diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
+index 1f21cd2..165ab4a 100644
+--- a/src/models/qwen4exp.cpp
++++ b/src/models/qwen4exp.cpp
+@@ -689,6 +689,24 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
+ 
+     res->add_input(std::move(inp));
+ 
++    // Single-layer MTP catch-up batches (process() with n_outputs == 0) never read attention, FFN, h_nextn, or logits;
++    // only the KV cache and QSA indexer K/pooled cache writes are observed by subsequent draft steps.
++    // Off: LLAMA_MTP_KV_ONLY=0
++    static const bool kv_only_enabled = [] {
++        const char * env = std::getenv("LLAMA_MTP_KV_ONLY");
++        return env == nullptr || *env == '\0' || std::atoi(env) != 0;
++    }();
++    const bool has_layer_inp = std::any_of(
++            cparams.embeddings_layer_inp.begin(), cparams.embeddings_layer_inp.end(),
++            [](bool v) { return v; });
++    const bool kv_only = kv_only_enabled &&
++            n_outputs == 0 &&
++            !cparams.embeddings &&
++            (!cparams.embeddings_nextn || cparams.embeddings_nextn_masked) &&
++            !has_layer_inp &&
++            h_nextn_dev == nullptr &&
++            mctx != nullptr;
++
+     auto * inp_hyb = build_inp_mem_hybrid();
+     const auto * mctx_hyb = static_cast<const llama_memory_hybrid_idx_context *>(inp_hyb->mctx);
+ 
+@@ -696,14 +714,14 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
+     ggml_build_forward_expand(gf, inp_hyb->get_recr()->s_copy);
+ 
+     llm_graph_input_kpool * inp_kpool = nullptr;
+-    if (mctx_hyb->get_idx() && hparams.indexer_kpool > 0) {
++    if (mctx_hyb->get_idx() && hparams.indexer_kpool > 0 && hparams.dsv4_compress_ratios[il] > 0) {
+         GGML_ASSERT(mctx_hyb->get_idx()->get_n_kv() == mctx_hyb->get_attn()->get_n_kv() &&
+                 "the indexer cache must track the attention cache cell for cell");
+-        inp_kpool = build_inp_kpool(mctx_hyb);
++        inp_kpool = build_inp_kpool(mctx_hyb, kv_only);
+     }
+ 
+     ggml_tensor * inp_pos     = build_inp_pos();
+-    ggml_tensor * inp_out_ids = build_inp_out_ids();
++    ggml_tensor * inp_out_ids = kv_only ? nullptr : build_inp_out_ids();
+ 
+     ggml_tensor * h_norm = build_norm(h, layer.nextn.hnorm, nullptr, LLM_NORM_RMS, il);
+     h_norm = ggml_reshape_3d(ctx0, h_norm, n_embd, hc, n_tokens);
+@@ -719,8 +737,13 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
+     res_hc = ggml_reshape_3d(ctx0, res_hc, n_embd, hc, n_tokens);
+     cb(res_hc, "mtp_eh_proj", il);
+ 
+-    hc_mix attn_mix = build_hc_mix(res_hc, layer.hc_attn_norm, layer.hc_attn_down, layer.hc_attn_up, layer.hc_attn_inject, layer.hc_attn_down_inject, il);
++    hc_mix attn_mix = build_hc_mix(res_hc, layer.hc_attn_norm, layer.hc_attn_down, layer.hc_attn_up,
++            kv_only ? nullptr : layer.hc_attn_inject, layer.hc_attn_down_inject, il);
+     ggml_tensor * cur    = attn_mix.cur;
++    if (kv_only) {
++        build_layer_attn_kv_only(inp_hyb->get_attn(), mctx_hyb, inp_kpool, cur, inp_pos, il);
++        return;
++    }
+     cur    = build_layer_attn(inp_hyb->get_attn(), mctx_hyb, inp_kpool, cur, inp_pos, il);
+     res_hc = build_hc_combine(res_hc, cur, attn_mix.inject, il);
+ 
+@@ -795,8 +818,8 @@ ggml_tensor * llama_model_qwen4exp::graph::build_norm_gated(
+ // QSA k-pool inputs, shared by the QSA layers: blocks of compress_ratio cells in sequence order, see llama_memory_hybrid_idx
+ class llama_model_qwen4exp::llm_graph_input_kpool : public llm_graph_input_i {
+ public:
+-    llm_graph_input_kpool(const llama_memory_hybrid_idx_context * mctx, uint32_t kpool, uint32_t top_k = 0, bool by_order = false) :
+-        mctx(mctx), kpool(kpool), top_k(top_k), by_order(by_order) {}
++    llm_graph_input_kpool(const llama_memory_hybrid_idx_context * mctx, uint32_t kpool, uint32_t top_k = 0, bool by_order = false, bool kv_only = false) :
++        mctx(mctx), kpool(kpool), top_k(top_k), by_order(by_order), kv_only(kv_only) {}
+     virtual ~llm_graph_input_kpool() = default;
+ 
+     void set_input(const llama_ubatch * ubatch) override {
+@@ -883,6 +906,13 @@ public:
+             return false;
+         }
+ 
++        if (kv_only) {
++            bool res = true;
++            res &= k_idxs->ne[0] == params.ubatch.n_tokens;
++            res &= n_new         == mctx->get_n_kpool_new();
++            return res;
++        }
++
+         const uint32_t n_pool = mctx->get_n_kpool();
+ 
+         bool res = true;
+@@ -948,13 +978,14 @@ public:
+     const uint32_t kpool;
+     const uint32_t top_k;
+     const bool     by_order;
++    const bool     kv_only;
+     uint32_t n_new = 0; // padded to a stable bound, never below 1
+     uint32_t n_sel = 0;
+     uint32_t n_kv  = 0;
+     uint32_t n_group = 0; // see sel_group
+ };
+ 
+-llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build_inp_kpool(const llama_memory_hybrid_idx_context * mctx_hyb) {
++llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build_inp_kpool(const llama_memory_hybrid_idx_context * mctx_hyb, bool kv_only) {
+     const auto * mctx_idx = mctx_hyb->get_idx();
+     GGML_ASSERT(mctx_idx != nullptr);
+ 
+@@ -963,38 +994,40 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
+     const uint32_t top_k  = hparams.indexer_top_k;
+     const bool by_order   = hparams.indexer_kpool_by_order;
+ 
+-    auto inp = std::make_unique<llm_graph_input_kpool>(mctx_hyb, kpool, top_k, by_order);
++    auto inp = std::make_unique<llm_graph_input_kpool>(mctx_hyb, kpool, top_k, by_order, kv_only);
+ 
+     inp->k_idxs = mctx_idx->build_input_k_idxs(ctx0, ubatch);
+     inp->n_kv   = mctx_idx->get_n_kv();
+     inp->n_new  = mctx_hyb->get_n_kpool_new();
+ 
+-    if (llm_graph_input_kpool::want_prefix(cparams, by_order, n_pool, kpool, top_k)) {
+-        // every pool fits in top_k: the selection is the causal mask of each token's sequence, so the graph skips the
+-        // indexer scoring; the pool_* selection inputs are left out, an unread input leaf could keep a stale allocation
+-        // flash attention requires an f16 mask
+-        const ggml_type type_mask = cparams.flash_attn ? GGML_TYPE_F16 : GGML_TYPE_F32;
+-        inp->prefix_mask = ggml_new_tensor_2d(ctx0, type_mask, inp->n_kv, n_tokens);
+-        ggml_set_input(inp->prefix_mask);
+-    } else {
+-        inp->pool_cells = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_pool);
+-        inp->pool_idxs  = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kpool, n_pool);
+-        inp->pool_mask  = ggml_new_tensor_2d(ctx0, GGML_TYPE_F16, n_pool, n_tokens);
+-        inp->tail_idxs  = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kpool - 1, n_tokens);
+-        ggml_set_input(inp->pool_cells);
+-        ggml_set_input(inp->pool_idxs);
+-        ggml_set_input(inp->pool_mask);
+-        ggml_set_input(inp->tail_idxs);
+-
+-        // set_input fills them all, so keep them allocated even when no op reads them
+-        ggml_build_forward_expand(gf, inp->pool_cells);
+-        ggml_build_forward_expand(gf, inp->pool_idxs);
+-        ggml_build_forward_expand(gf, inp->pool_mask);
+-        ggml_build_forward_expand(gf, inp->tail_idxs);
+-    }
+-    // the top blocks plus the tail
+-    inp->n_sel = kpool*std::min<uint32_t>(n_pool, hparams.indexer_top_k / kpool) + kpool - 1;
+-    inp->n_group = llm_graph_input_kpool::sel_group(cparams, ubatch);
++    if (!kv_only) {
++        if (llm_graph_input_kpool::want_prefix(cparams, by_order, n_pool, kpool, top_k)) {
++            // every pool fits in top_k: the selection is the causal mask of each token's sequence, so the graph skips the
++            // indexer scoring; the pool_* selection inputs are left out, an unread input leaf could keep a stale allocation
++            // flash attention requires an f16 mask
++            const ggml_type type_mask = cparams.flash_attn ? GGML_TYPE_F16 : GGML_TYPE_F32;
++            inp->prefix_mask = ggml_new_tensor_2d(ctx0, type_mask, inp->n_kv, n_tokens);
++            ggml_set_input(inp->prefix_mask);
++        } else {
++            inp->pool_cells = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_pool);
++            inp->pool_idxs  = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kpool, n_pool);
++            inp->pool_mask  = ggml_new_tensor_2d(ctx0, GGML_TYPE_F16, n_pool, n_tokens);
++            inp->tail_idxs  = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kpool - 1, n_tokens);
++            ggml_set_input(inp->pool_cells);
++            ggml_set_input(inp->pool_idxs);
++            ggml_set_input(inp->pool_mask);
++            ggml_set_input(inp->tail_idxs);
++
++            // set_input fills them all, so keep them allocated even when no op reads them
++            ggml_build_forward_expand(gf, inp->pool_cells);
++            ggml_build_forward_expand(gf, inp->pool_idxs);
++            ggml_build_forward_expand(gf, inp->pool_mask);
++            ggml_build_forward_expand(gf, inp->tail_idxs);
++        }
++        // the top blocks plus the tail
++        inp->n_sel = kpool*std::min<uint32_t>(n_pool, hparams.indexer_top_k / kpool) + kpool - 1;
++        inp->n_group = llm_graph_input_kpool::sel_group(cparams, ubatch);
++    }
+ 
+     inp->new_pool_idxs = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kpool, inp->n_new);
+     ggml_set_input(inp->new_pool_idxs);
+@@ -1128,6 +1161,11 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
+     // the older pools come from the rows earlier ubatches wrote
+     ggml_build_forward_expand(gf, kpool_cache.scatter_pooled(pooled_new, inp_kpool->new_pool_rep));
+ 
++    // KV-only catch-up pass: indexer raw and pooled keys are now up to date; skip selection and scoring
++    if (inp_kpool->kv_only) {
++        return nullptr;
++    }
++
+     // all pools fit in top_k: the raw and pooled keys above stay up to date, so the ubatch that passes top_k scores
+     // exactly, but the indexer query, scoring and top-k are skipped. the selection is the n_kv-wide mask, no row lists
+     if (inp_kpool->prefix_mask) {
+@@ -1469,6 +1507,83 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
+     return cur;
+ }
+ 
++void llama_model_qwen4exp::graph::build_layer_attn_kv_only(
++        llm_graph_input_attn_kv * inp,
++        const llama_memory_hybrid_idx_context * mctx_hyb,
++        llm_graph_input_kpool *   inp_kpool,
++        ggml_tensor *             cur,
++        ggml_tensor *             inp_pos,
++        int                       il) {
++    const int64_t n_embd_head = hparams.n_embd_head_v();
++    GGML_ASSERT(n_embd_head == hparams.n_embd_head_k());
++    GGML_ASSERT(inp != nullptr);
++
++    const bool qsa = inp_kpool != nullptr && hparams.dsv4_compress_ratios[il] > 0;
++    if (qsa) {
++        GGML_ASSERT(mctx_hyb != nullptr && inp_kpool->kv_only);
++        build_qsa_sel(mctx_hyb, inp_kpool, cur, inp_pos, nullptr, il);
++    }
++
++    const auto & layer = model.layers[il];
++    ggml_tensor * Kcur = nullptr;
++    ggml_tensor * Vcur = nullptr;
++    if (layer.wqkv) {
++        auto [Qcur_full, K, V] = build_qkv(layer, cur,
++                n_embd_head * 2, n_head,
++                n_embd_head,     n_head_kv,
++                n_embd_head,     n_head_kv,
++                il, false);
++        GGML_UNUSED(Qcur_full);
++        Kcur = K;
++        Vcur = V;
++    } else {
++        Kcur = build_lora_mm(layer.wk, cur);
++        if (layer.wk_b) {
++            Kcur = ggml_add(ctx0, Kcur, layer.wk_b);
++        }
++        Vcur = build_lora_mm(layer.wv, cur);
++        if (layer.wv_b) {
++            Vcur = ggml_add(ctx0, Vcur, layer.wv_b);
++        }
++    }
++    cb(Kcur, "Kcur", il);
++    cb(Vcur, "Vcur", il);
++
++    Kcur = ggml_reshape_3d(ctx0, Kcur, n_embd_head, n_head_kv, n_tokens);
++    Kcur = build_norm(Kcur, layer.attn_k_norm, nullptr, LLM_NORM_RMS, il);
++    cb(Kcur, "Kcur_normed", il);
++
++    Vcur = ggml_reshape_3d(ctx0, Vcur, n_embd_head, n_head_kv, n_tokens);
++
++    Kcur = build_rope(Kcur, inp_pos, il);
++    cb(Kcur, "Kcur", il);
++    cb(Vcur, "Vcur", il);
++
++    if (inp->self_k_rot[il]) {
++        Kcur = llama_mul_mat_hadamard(ctx0, Kcur, inp->self_k_rot[il]);
++    }
++    if (inp->self_v_rot[il]) {
++        Vcur = llama_mul_mat_hadamard(ctx0, Vcur, inp->self_v_rot[il]);
++    }
++
++    const auto * mctx_cur = inp->mctx;
++    if (!qsa) {
++        if (ggml_tensor * scale = mctx_cur->get_k_scale(il)) {
++            Kcur = ggml_div(ctx0, Kcur, scale);
++        }
++        if (ggml_tensor * scale = mctx_cur->get_v_scale(il)) {
++            Vcur = ggml_div(ctx0, Vcur, scale);
++        }
++    }
++
++    // expand k after v to match build_attn_qsa ordering (enables rope fusion into KV cache)
++    ggml_build_forward_expand(gf, Vcur);
++    ggml_build_forward_expand(gf, Kcur);
++
++    ggml_build_forward_expand(gf, mctx_cur->cpy_k(ctx0, Kcur, inp->get_k_idxs(), il));
++    ggml_build_forward_expand(gf, mctx_cur->cpy_v(ctx0, Vcur, inp->get_v_idxs(), il));
++}
++
+ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
+         llm_graph_input_rs * inp,
+         ggml_tensor *        cur,
+-- 
+2.50.1 (Apple Git-155)
+

@@ -1,0 +1,190 @@
+From 29ce34c367531d5916ebd7a0206ecce8268243be Mon Sep 17 00:00:00 2001
+From: Juni Kim <junikimm717@gmail.com>
+Date: Sat, 19 Dec 2026 09:03:46 -0500
+Subject: [PATCH 3/4] metal : poll for GPU completion in synchronize
+ (GGML_METAL_SPIN_WAIT)
+
+waitUntilCompleted returns ~75-100 us after the GPU finished, on every
+draft/verify handoff. Default (2): the last command buffer of a graph and the
+readback buffer signal a shared event, synchronize spins on its value (~30 us
+after the GPU is done) and releases command buffers whose status is not yet
+updated at a later synchronize. 1 = spin on the command buffer status, 0 = old
+behavior. The busy core also measured faster GPU execution (GPU busy time per
+request -2.4%).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01N3WvBbAGRV1kVwMBqmcUAo
+---
+ ggml/src/ggml-metal/ggml-metal-context.m | 104 ++++++++++++++++++++++-
+ 1 file changed, 103 insertions(+), 1 deletion(-)
+
+diff --git a/ggml/src/ggml-metal/ggml-metal-context.m b/ggml/src/ggml-metal/ggml-metal-context.m
+index 441097a..9afddb1 100644
+--- a/ggml/src/ggml-metal/ggml-metal-context.m
++++ b/ggml/src/ggml-metal/ggml-metal-context.m
+@@ -78,6 +78,13 @@
+     // coalesced output-extraction readbacks: pending get_tensor_async blits accumulate in this one command buffer until it is flushed (committed) by ggml_metal_flush_readbacks; see that function for the rationale
+     id<MTLCommandBuffer>      cmd_buf_rd;
+     id<MTLBlitCommandEncoder> enc_rd;
++
++    // GGML_METAL_SPIN_WAIT=2: the last command buffer of a graph and the readback buffer signal ev_done, and
++    // ggml_metal_synchronize polls its value, which the GPU updates before the command buffer status is updated
++    id<MTLSharedEvent>   ev_done;
++    uint64_t             ev_done_val;
++    id<MTLCommandBuffer> ev_done_cb;      // the command buffer that signals ev_done_val
++    NSMutableArray *     cmd_bufs_pending; // done by ev_done, but with a status that was not yet updated
+     int                       n_rd;
+     size_t                    n_rd_bytes;
+ 
+@@ -188,6 +195,10 @@ ggml_metal_t ggml_metal_init(ggml_metal_device_t dev) {
+         }
+ 
+         res->cmd_bufs_ext = [[NSMutableArray alloc] init];
++        res->cmd_bufs_pending = [[NSMutableArray alloc] init];
++        res->ev_done = [ggml_metal_device_get_obj(dev) newSharedEvent];
++        res->ev_done_val = 0;
++        res->ev_done_cb = nil;
+         res->buf_refs     = [[NSMutableArray alloc] init];
+ 
+         res->cmd_buf_last = nil;
+@@ -222,6 +233,11 @@ void ggml_metal_free(ggml_metal_t ctx) {
+ 
+     [ctx->cmd_bufs_ext removeAllObjects];
+     [ctx->cmd_bufs_ext release];
++    for (id<MTLCommandBuffer> cb in ctx->cmd_bufs_pending) {
++        [cb waitUntilCompleted];
++    }
++    [ctx->cmd_bufs_pending release];
++    [ctx->ev_done release];
+ 
+     @autoreleasepool {
+         [ctx->buf_refs removeAllObjects];
+@@ -264,6 +280,28 @@ void ggml_metal_free(ggml_metal_t ctx) {
+     return ctx->name;
+ }
+ 
++// how ggml_metal_synchronize waits for the GPU (GGML_METAL_SPIN_WAIT):
++//   0 = waitUntilCompleted (sleeps; the thread wakes ~75-100 us after the GPU is done)
++//   1 = poll the command buffer status (~65 us after the GPU is done)
++//   2 = (default) poll a shared event that the GPU signals at the end of a graph and of the readbacks (~30 us)
++// polling keeps one CPU core busy while the GPU works, which also measured faster GPU execution on M4 Pro
++static int ggml_metal_spin_wait(void) {
++    static int spin = -1;
++    if (spin < 0) {
++        const char * v = getenv("GGML_METAL_SPIN_WAIT");
++        spin = v ? atoi(v) : 2;
++    }
++    return spin;
++}
++
++static void ggml_metal_signal_done(ggml_metal_t ctx, id<MTLCommandBuffer> cmd_buf) {
++    if (ggml_metal_spin_wait() < 2) {
++        return;
++    }
++    [cmd_buf encodeSignalEvent:ctx->ev_done value:++ctx->ev_done_val];
++    ctx->ev_done_cb = cmd_buf;
++}
++
+ // GGML_TRACE: record the GPU execution span of a command buffer, without waiting for it
+ static void ggml_metal_trace_cmd_buf(id<MTLCommandBuffer> cmd_buf, const char * name, int64_t a, int64_t b) {
+     if (!ggml_trace_enabled()) {
+@@ -289,6 +327,8 @@ static void ggml_metal_flush_readbacks(ggml_metal_t ctx) {
+     [ctx->enc_rd release];
+     ctx->enc_rd = nil;
+ 
++    ggml_metal_trace_cmd_buf(ctx->cmd_buf_rd, "gpu_rd", ctx->n_rd, (int64_t) ctx->n_rd_bytes);
++    ggml_metal_signal_done(ctx, ctx->cmd_buf_rd);
+     [ctx->cmd_buf_rd commit];
+ 
+     [ctx->cmd_bufs_ext addObject:ctx->cmd_buf_rd];
+@@ -304,10 +344,55 @@ static void ggml_metal_flush_readbacks(ggml_metal_t ctx) {
+ void ggml_metal_synchronize(ggml_metal_t ctx) {
+     ggml_metal_flush_readbacks(ctx);
+ 
++    bool fast_done = false;
++
++    // release the command buffers that completed after a previous synchronization found them done by ev_done
++    if (ctx->cmd_bufs_pending.count > 0) {
++        NSMutableArray * still = nil;
++        for (id<MTLCommandBuffer> cb in ctx->cmd_bufs_pending) {
++            const MTLCommandBufferStatus status = [cb status];
++            if (status == MTLCommandBufferStatusCompleted) {
++                // released by removeAllObjects below
++            } else if (status == MTLCommandBufferStatusError) {
++                GGML_LOG_ERROR("%s: error: command buffer failed: %s\n", __func__, [[cb error].localizedDescription UTF8String]);
++                ctx->has_error = true;
++            } else {
++                if (!still) {
++                    still = [[NSMutableArray alloc] init];
++                }
++                [still addObject:cb];
++            }
++        }
++        [ctx->cmd_bufs_pending removeAllObjects];
++        if (still) {
++            [ctx->cmd_bufs_pending addObjectsFromArray:still];
++            [still release];
++        }
++    }
++
+     // wait for any backend operations to finish
+     if (ctx->cmd_buf_last) {
+-        [ctx->cmd_buf_last waitUntilCompleted];
++        const int64_t t0 = ggml_trace_enabled() ? ggml_trace_now_ns() : 0;
++        const int spin = ggml_metal_spin_wait();
++        if (spin >= 2 && ctx->cmd_buf_last == ctx->ev_done_cb) {
++            // the GPU signals the event after the work of the queue up to it, the status follows later
++            while ([ctx->ev_done signaledValue] < ctx->ev_done_val) {
++                __asm__ volatile("yield");
++            }
++            fast_done = true;
++        } else {
++            if (spin) {
++                // poll the status instead of sleeping in waitUntilCompleted: avoids the wake-up latency of the waiting thread
++                while ([ctx->cmd_buf_last status] < MTLCommandBufferStatusCompleted) {
++                    __asm__ volatile("yield");
++                }
++            }
++            [ctx->cmd_buf_last waitUntilCompleted];
++        }
+         ctx->cmd_buf_last = nil;
++        if (t0) {
++            ggml_trace_event("mtl_wait", t0, ggml_trace_now_ns(), 0, 0);
++        }
+     }
+ 
+     // check status of all command buffers
+@@ -338,6 +423,12 @@ void ggml_metal_synchronize(ggml_metal_t ctx) {
+             id<MTLCommandBuffer> cmd_buf = ctx->cmd_bufs_ext[i];
+ 
+             MTLCommandBufferStatus status = [cmd_buf status];
++            if (fast_done && status != MTLCommandBufferStatusCompleted && status != MTLCommandBufferStatusError) {
++                // done on the GPU (ev_done), the status is not updated yet: check and release it later
++                [ctx->cmd_bufs_pending addObject:cmd_buf];
++                [cmd_buf release];
++                continue;
++            }
+             if (status != MTLCommandBufferStatusCompleted) {
+                 GGML_LOG_ERROR("%s: error: command buffer %d failed with status %d\n", __func__, (int) i, (int) status);
+                 if (status == MTLCommandBufferStatusError) {
+@@ -706,6 +797,17 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
+ 
+                 ggml_metal_op_free(ctx_op);
+ 
++                if (i1 == gf->n_nodes) {
++                    ggml_metal_signal_done(ctx, cmd_buf);
++                }
++
++                if (t_enc0) {
++                    ggml_metal_trace_cmd_buf(cmd_buf, "gpu", n_chunk, gf->n_nodes);
++                    const int64_t t_c = ggml_trace_now_ns();
++                    ggml_trace_event("mtl_chunk_commit", t_c, t_c, n_chunk, i1 - i0);
++                }
++                n_chunk++;
++
+                 [cmd_buf commit];
+ 
+                 // checked and released by ggml_metal_synchronize
+-- 
+2.50.1 (Apple Git-155)
+

@@ -1,0 +1,86 @@
+From 828b4133896082a3ce6c835dd8f4e7c311df5d05 Mon Sep 17 00:00:00 2001
+From: Juni Kim <junikimm717@gmail.com>
+Date: Sat, 19 Dec 2026 15:28:00 -0500
+Subject: [PATCH] llama : output shortlist for multi-token batches
+ (LLAMA_OUTPUT_SHORTLIST_MAX_TOKENS)
+
+Default 1 (unchanged). 8 also shortlists spec-decode verify batches; greedy
+output identical, +0.3% (noise): the 1-bit scan over 5 tokens is ALU-bound.
+---
+ src/llama-graph.cpp | 21 +++++++++++----------
+ src/llama-model.cpp |  3 +++
+ src/llama-model.h   |  2 ++
+ 3 files changed, 16 insertions(+), 10 deletions(-)
+
+diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
+index c3509ef..1c654c9 100644
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -1937,7 +1937,8 @@ ggml_tensor * llm_graph_context::build_lora_mm(
+ 
+     // 2-stage output shortlist: coarse Q1_0 scan -> top-K -> exact rescore of K rows -> scatter
+     if (w == model.output && model.output_q1_0 != nullptr && model.output_shortlist_k > 0 &&
+-            cur_mm->ne[1] == 1 && get_weight_scale(w) == nullptr && get_input_scale(w) == nullptr) {
++            cur_mm->ne[1] >= 1 && cur_mm->ne[1] <= model.output_shortlist_max_tokens && ggml_n_dims(cur_mm) <= 2 &&
++            get_weight_scale(w) == nullptr && get_input_scale(w) == nullptr) {
+         bool has_lora = false;
+         for (const auto & lora : *loras) {
+             if (lora.first->get_weight(w) != nullptr) {
+@@ -1946,18 +1947,18 @@ ggml_tensor * llm_graph_context::build_lora_mm(
+             }
+         }
+         if (!has_lora) {
++            // one shortlist per token: the verify batch of spec decoding gets the same 2-stage scan as a single token
+             const int64_t k = model.output_shortlist_k;
+             const int64_t n_vocab = w->ne[1];
+-            ggml_tensor * approx = ggml_mul_mat(ctx0, model.output_q1_0, cur_mm);
+-            ggml_tensor * top_idx = ggml_top_k(ctx0, approx, (int) k);
+-            ggml_tensor * top_idx_1d = ggml_reshape_1d(ctx0, top_idx, k);
++            const int64_t n_tok = cur_mm->ne[1];
++            ggml_tensor * approx = ggml_mul_mat(ctx0, model.output_q1_0, cur_mm);              // [n_vocab, n_tok]
++            ggml_tensor * top_idx = ggml_top_k(ctx0, approx, (int) k);                         // [k, n_tok]
+             ggml_tensor * out_3d = ggml_view_3d(ctx0, w, w->ne[0], 1, n_vocab, w->nb[1], w->nb[1], 0);
+-            ggml_tensor * sub_logits_3d = ggml_mul_mat_id(ctx0, out_3d, cur_mm, top_idx);
+-            ggml_tensor * sub_logits = ggml_reshape_2d(ctx0, sub_logits_3d, k, 1);
+-            ggml_tensor * base_2d = ggml_reshape_2d(ctx0, approx, 1, n_vocab);
+-            ggml_tensor * sub_2d = ggml_reshape_2d(ctx0, sub_logits, 1, k);
+-            ggml_tensor * full_2d = ggml_set_rows(ctx0, base_2d, sub_2d, top_idx_1d);
+-            ggml_tensor * res = ggml_reshape_2d(ctx0, full_2d, n_vocab, 1);
++            ggml_tensor * cur_3d = ggml_reshape_3d(ctx0, cur_mm, cur_mm->ne[0], 1, n_tok);
++            ggml_tensor * sub_logits = ggml_mul_mat_id(ctx0, out_3d, cur_3d, top_idx);        // [1, k, n_tok]
++            ggml_tensor * base_3d = ggml_reshape_3d(ctx0, approx, 1, n_vocab, n_tok);
++            ggml_tensor * full_3d = ggml_set_rows(ctx0, base_3d, sub_logits, top_idx);
++            ggml_tensor * res = ggml_reshape_2d(ctx0, full_3d, n_vocab, n_tok);
+             prec_policy.apply(res, w);
+             return res;
+         }
+diff --git a/src/llama-model.cpp b/src/llama-model.cpp
+index 92a54c2..5cc4b53 100644
+--- a/src/llama-model.cpp
++++ b/src/llama-model.cpp
+@@ -2270,6 +2270,9 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+                     ggml_backend_tensor_set(q1_t, dst_raw.data(), 0, dst_raw.size());
+                     output_q1_0 = q1_t;
+                     output_shortlist_k = (int32_t) k;
++                    if (const char * env_m = std::getenv("LLAMA_OUTPUT_SHORTLIST_MAX_TOKENS")) {
++                        output_shortlist_max_tokens = std::max(1, std::atoi(env_m));
++                    }
+ 
+                     std::vector<ggml_backend_buffer_ptr> bufs;
+                     bufs.push_back(std::move(q1_buf));
+diff --git a/src/llama-model.h b/src/llama-model.h
+index 6becf27..0a7fa96 100644
+--- a/src/llama-model.h
++++ b/src/llama-model.h
+@@ -864,6 +864,8 @@ struct llama_model {
+     struct ggml_tensor * output_norm_enc = nullptr;
+ 
+     int32_t output_shortlist_k = 0;
++    // largest batch (tokens with logits) that uses the shortlist, LLAMA_OUTPUT_SHORTLIST_MAX_TOKENS (default 1 = single token; 8 also shortlists spec-decode verify batches, +0.3% in bench/topk, within noise)
++    int32_t output_shortlist_max_tokens = 1;
+ 
+     // NextN/MTP model-level projections
+     struct ggml_tensor * nextn_proj_pre  = nullptr;
+-- 
+2.50.1 (Apple Git-155)
+

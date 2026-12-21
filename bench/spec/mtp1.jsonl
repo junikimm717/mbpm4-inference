@@ -1,0 +1,7 @@
+{"label": "mtp1", "task": "write", "temp": 0.0, "prompt_n": 71, "pp_tps": 118.6, "gen": 512, "tg_tps": 59.3, "draft_n": 279, "accepted": 231, "accept_rate": 0.828}
+{"label": "mtp1", "task": "edit", "temp": 0.0, "prompt_n": 3139, "pp_tps": 580.1, "gen": 512, "tg_tps": 62.8, "draft_n": 258, "accepted": 253, "accept_rate": 0.981}
+{"label": "mtp1", "task": "prose", "temp": 0.0, "prompt_n": 75, "pp_tps": 245.9, "gen": 512, "tg_tps": 56.5, "draft_n": 292, "accepted": 218, "accept_rate": 0.747}
+{"label": "mtp1", "task": "write", "temp": 1.0, "prompt_n": 72, "pp_tps": 239.7, "gen": 512, "tg_tps": 57.5, "draft_n": 286, "accepted": 225, "accept_rate": 0.787}
+{"label": "mtp1", "task": "edit", "temp": 1.0, "prompt_n": 3139, "pp_tps": 583.0, "gen": 512, "tg_tps": 58.6, "draft_n": 263, "accepted": 248, "accept_rate": 0.943}
+{"label": "mtp1", "task": "prose", "temp": 1.0, "prompt_n": 75, "pp_tps": 230.6, "gen": 512, "tg_tps": 44.8, "draft_n": 306, "accepted": 204, "accept_rate": 0.667}
+{"label": "mtp1", "mean_tg_tps": 56.6}

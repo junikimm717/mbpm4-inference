@@ -1,0 +1,791 @@
+From 784b95d1ffc579f59d5ac0a250f3cf662673404d Mon Sep 17 00:00:00 2001
+From: Juni Kim <junikimm717@gmail.com>
+Date: Sun, 20 Dec 2026 06:56:34 -0500
+Subject: [PATCH 29/31] metal : FP16 double-buffered Q1_0 LUT matmul for B=2..8
+ (GGML_METAL_NO_Q1_LUT)
+
+4-bit nibble LUT in FP16 threadgroup memory (double-buffered, RPT=4, 0 spills,
+<=75 GPRs for B=2..5) for Q1_0 matmul on small batches (default B=2..8 via
+GGML_METAL_Q1_LUT_MIN_B=2; B=1 stays on stock mul_mv_q1_0).
+
+Makes verify-batch output shortlist (LLAMA_OUTPUT_SHORTLIST_MAX_TOKENS=8) a net
+win on M4 Pro: Q1_0 perf 1.38-2.14x faster on n=2..5; spec server A/B
+(bench/q1-lut-ab, 2 interleaved rounds) main_tg_tps 85.7 -> 88.5 (+3.2%),
+greedy output bit-identical. Kill switch: GGML_METAL_NO_Q1_LUT=1.
+---
+ ggml/src/ggml-metal/ggml-metal-common.cpp |  66 +++
+ ggml/src/ggml-metal/ggml-metal-common.h   |   1 +
+ ggml/src/ggml-metal/ggml-metal-device.cpp |  41 ++
+ ggml/src/ggml-metal/ggml-metal-device.h   |   1 +
+ ggml/src/ggml-metal/ggml-metal-impl.h     |   1 +
+ ggml/src/ggml-metal/ggml-metal-ops.cpp    |  69 +++
+ ggml/src/ggml-metal/kernels/mul_mv.metal  | 494 ++++++++++++++++++++++
+ 7 files changed, 673 insertions(+)
+
+diff --git a/ggml/src/ggml-metal/ggml-metal-common.cpp b/ggml/src/ggml-metal/ggml-metal-common.cpp
+index d652614..9be2e15 100644
+--- a/ggml/src/ggml-metal/ggml-metal-common.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-common.cpp
+@@ -5,6 +5,7 @@
+ #include "ggml-impl.h"
+ #include "ggml-backend-impl.h"
+ 
++#include <cstdlib>
+ #include <vector>
+ 
+ // must stay in sync with the kernel_fwht_<type>_<N> templates in misc.metal. Widths up to
+@@ -172,6 +173,71 @@ bool ggml_metal_op_mul_mat_may_use_mma(const struct ggml_tensor * op) {
+     return ggml_metal_op_mul_mat_mma_type_supported(op) && op->src[1]->type == GGML_TYPE_F32;
+ }
+ 
++bool ggml_metal_op_mul_mat_use_q1_lut(const struct ggml_tensor * op) {
++    static const bool disabled = [] {
++        const char * env = getenv("GGML_METAL_NO_Q1_LUT");
++        return env != nullptr && atoi(env) != 0;
++    }();
++    if (disabled) {
++        return false;
++    }
++
++    const ggml_tensor * src0 = op->src[0];
++    const ggml_tensor * src1 = op->src[1];
++
++    if (src0->type != GGML_TYPE_Q1_0 || src1->type != GGML_TYPE_F32 || op->type != GGML_TYPE_F32) {
++        return false;
++    }
++
++    const int64_t qk = ggml_blck_size(GGML_TYPE_Q1_0);
++    const size_t  ts = ggml_type_size(GGML_TYPE_Q1_0);
++
++    if (src0->ne[0] <= 0 || src0->ne[0] % qk != 0 || src0->ne[1] <= 0) {
++        return false;
++    }
++
++    static const int min_b = [] {
++        const char * env = getenv("GGML_METAL_Q1_LUT_MIN_B");
++        const int v = env != nullptr ? atoi(env) : 2;
++        return v < 1 ? 1 : v;
++    }();
++
++    if (src1->ne[1] < min_b || src1->ne[1] > 8) {
++        return false;
++    }
++
++    if (ggml_is_transposed(src0) || ggml_is_transposed(src1)) {
++        return false;
++    }
++
++    // block_q1_0 is 18 bytes (2-byte aligned); kernel loads half d and uint16_t qs[]
++    if (src0->nb[0] != ts ||
++        ((uintptr_t) src0->data) % 2 != 0 ||
++        src0->nb[1] % 2 != 0 || src0->nb[2] % 2 != 0 || src0->nb[3] % 2 != 0) {
++        return false;
++    }
++
++    // src1 is F32 (4-byte aligned)
++    if (src1->nb[0] != sizeof(float) ||
++        ((uintptr_t) src1->data) % 4 != 0 ||
++        src1->nb[1] % 4 != 0 || src1->nb[2] % 4 != 0 || src1->nb[3] % 4 != 0) {
++        return false;
++    }
++
++    if (!ggml_is_contiguous(op)) {
++        return false;
++    }
++
++    // batch dimensions go into int16 function constants
++    if (src1->ne[2] > INT16_MAX ||
++        src1->ne[2] / src0->ne[2] > INT16_MAX ||
++        src1->ne[3] / src0->ne[3] > INT16_MAX) {
++        return false;
++    }
++
++    return true;
++}
++
+ // represents a memory range (i.e. an interval from a starting address p0 to an ending address p1 in a given buffer pb)
+ // the type indicates whether it is a source range (i.e. ops read data from it) or a destination range (i.e. ops write data to it)
+ struct ggml_mem_range {
+diff --git a/ggml/src/ggml-metal/ggml-metal-common.h b/ggml/src/ggml-metal/ggml-metal-common.h
+index c86d92b..8a98d0c 100644
+--- a/ggml/src/ggml-metal/ggml-metal-common.h
++++ b/ggml/src/ggml-metal/ggml-metal-common.h
+@@ -57,6 +57,7 @@ bool ggml_metal_op_mul_mat_id_use_mm(const struct ggml_tensor * op, bool has_sim
+ 
+ bool ggml_metal_op_mul_mat_use_mma    (const struct ggml_tensor * op);
+ bool ggml_metal_op_mul_mat_may_use_mma(const struct ggml_tensor * op); // graph structure only
++bool ggml_metal_op_mul_mat_use_q1_lut (const struct ggml_tensor * op);
+ 
+ // the few-row MMA kernel for a src0 type and rt src1 tiles: per 32-weight block (q4_0, q8_0 with one tile), q5_K, or the generic 64-weight chunk kernel
+ enum ggml_metal_mma_kind { GGML_METAL_MMA_KIND_BLK, GGML_METAL_MMA_KIND_Q5_K, GGML_METAL_MMA_KIND_GEN };
+diff --git a/ggml/src/ggml-metal/ggml-metal-device.cpp b/ggml/src/ggml-metal/ggml-metal-device.cpp
+index 6e882a3..6a2fb4f 100644
+--- a/ggml/src/ggml-metal/ggml-metal-device.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-device.cpp
+@@ -1055,6 +1055,47 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_mma(ggml_
+     return res;
+ }
+ 
++ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_q1_lut(ggml_metal_library_t lib, const ggml_tensor * op, bool add) {
++    char base[256];
++    char name[256];
++
++    const int ne11 = (int) op->src[1]->ne[1];
++    const int ne12 = (int) op->src[1]->ne[2];
++    const int r2   = ne12 / (int) op->src[0]->ne[2];
++    const int r3   = (int) (op->src[1]->ne[3] / op->src[0]->ne[3]);
++
++    GGML_ASSERT(ne11 >= 1 && ne11 <= 8);
++    GGML_ASSERT(ne12 <= INT16_MAX && r2 <= INT16_MAX && r3 <= INT16_MAX);
++
++    snprintf(base, sizeof(base), "kernel_mul_mv_q1_0_lut_f32_b%d", ne11);
++    snprintf(name, sizeof(name), "%s_ne12=%d_r2=%d_r3=%d_add=%d", base, ne12, r2, r3, add);
++
++    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
++    if (!res.pipeline) {
++        ggml_metal_cv_t cv = ggml_metal_cv_init();
++
++        ggml_metal_cv_set_int16(cv, (int16_t) ne12, FC_MUL_MV_Q1_LUT + 0);
++        ggml_metal_cv_set_int16(cv, (int16_t) r2,   FC_MUL_MV_Q1_LUT + 1);
++        ggml_metal_cv_set_int16(cv, (int16_t) r3,   FC_MUL_MV_Q1_LUT + 2);
++        ggml_metal_cv_set_bool (cv, add,            FC_MUL_MV_Q1_LUT + 3);
++
++        res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
++
++        ggml_metal_cv_free(cv);
++    }
++
++    static const int    k_nsg [9] = { 0, 4,    8,    8,    8,    8,     8,     8,     8     };
++    static const int    k_rpt [9] = { 0, 4,    4,    4,    4,    4,     4,     4,     4     };
++    static const size_t k_smem[9] = { 0, 8192, 4096, 8192, 8192, 10240, 12288, 16384, 16384 };
++
++    res.nsg  = k_nsg[ne11];
++    res.nr0  = (k_nsg[ne11] * 4) * k_rpt[ne11];
++    res.nr1  = ne11;
++    res.smem = k_smem[ne11];
++
++    return res;
++}
++
+ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm(ggml_metal_library_t lib, const ggml_tensor * op) {
+     char base[256];
+     char name[256];
+diff --git a/ggml/src/ggml-metal/ggml-metal-device.h b/ggml/src/ggml-metal/ggml-metal-device.h
+index 916b4c5..aa2792a 100644
+--- a/ggml/src/ggml-metal/ggml-metal-device.h
++++ b/ggml/src/ggml-metal/ggml-metal-device.h
+@@ -147,6 +147,7 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_solve_tri
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_ext        (ggml_metal_library_t lib, const struct ggml_tensor * op, int nsg, int nxpsg, int r1ptg);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_mma        (ggml_metal_library_t lib, const struct ggml_tensor * op, int nsg, int nt, int rt, bool add);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_mma_auto   (ggml_metal_library_t lib, const struct ggml_tensor * op, bool add);
++struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_q1_lut     (ggml_metal_library_t lib, const struct ggml_tensor * op, bool add);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm            (ggml_metal_library_t lib, const struct ggml_tensor * op);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv            (ggml_metal_library_t lib, const struct ggml_tensor * op);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_id_map0    (ggml_metal_library_t lib, int ne02, int ne20);
+diff --git a/ggml/src/ggml-metal/ggml-metal-impl.h b/ggml/src/ggml-metal/ggml-metal-impl.h
+index 31c69b7..215e166 100644
+--- a/ggml/src/ggml-metal/ggml-metal-impl.h
++++ b/ggml/src/ggml-metal/ggml-metal-impl.h
+@@ -145,6 +145,7 @@
+ #define FC_HC_FUSE                     2600
+ #define FC_MOE_FFN                     2700
+ #define FC_GDN_R2                      3100 // gdn layer body fusions, round 2 (3100-3199)
++#define FC_MUL_MV_Q1_LUT               3300 // LUT-based Q1_0 matmul for B = 1..8
+ 
+ // op-specific constants
+ #define OP_FLASH_ATTN_EXT_NQPSG 8
+diff --git a/ggml/src/ggml-metal/ggml-metal-ops.cpp b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+index 712c5a8..257f310 100644
+--- a/ggml/src/ggml-metal/ggml-metal-ops.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+@@ -3105,6 +3105,69 @@ static int ggml_metal_op_mul_mat_mma(ggml_metal_op_t ctx, int idx) {
+     return n_fuse;
+ }
+ 
++static int ggml_metal_op_mul_mat_q1_lut(ggml_metal_op_t ctx, int idx) {
++    ggml_tensor * op = ctx->node(idx);
++
++    ggml_metal_library_t lib = ctx->lib;
++    ggml_metal_encoder_t enc = ctx->enc;
++
++    GGML_TENSOR_LOCALS( int32_t, ne0, op->src[0], ne);
++    GGML_TENSOR_LOCALS(uint64_t, nb0, op->src[0], nb);
++    GGML_TENSOR_LOCALS( int32_t, ne1, op->src[1], ne);
++    GGML_TENSOR_LOCALS(uint64_t, nb1, op->src[1], nb);
++    GGML_TENSOR_LOCALS( int32_t, ne,  op,         ne);
++
++    // honor MUL_MAT_ADD fusion if the fusion table matched it for this node
++    const int  n_fuse   = ggml_metal_op_try_fusion(ctx, idx, GGML_METAL_FUSION_MUL_MAT_ADD);
++    const bool fuse_add = n_fuse > 1;
++
++    const ggml_tensor * dst = op;
++    const ggml_tensor * res = dst;
++
++    if (fuse_add) {
++        dst = ctx->node(idx + n_fuse - 1);
++        res = dst->src[0] == op ? dst->src[1] : dst->src[0];
++    }
++
++    auto pipeline = ggml_metal_library_get_pipeline_mul_mv_q1_lut(lib, op, fuse_add);
++
++    ggml_metal_kargs_mul_mv_ext args = {
++        /*.ne00  =*/ ne00,
++        /*.ne01  =*/ ne01,
++        /*.ne02  =*/ ne02,
++        /*.nb00  =*/ nb00,
++        /*.nb01  =*/ nb01,
++        /*.nb02  =*/ nb02,
++        /*.nb03  =*/ nb03,
++        /*.ne10  =*/ ne10,
++        /*.ne11  =*/ ne11,
++        /*.ne12  =*/ ne12,
++        /*.nb10  =*/ nb10,
++        /*.nb11  =*/ nb11,
++        /*.nb12  =*/ nb12,
++        /*.nb13  =*/ nb13,
++        /*.ne0   =*/ ne0,
++        /*.ne1   =*/ ne1,
++        /*.r2    =*/ (int16_t) (ne12/ne02),
++        /*.r3    =*/ (int16_t) (ne13/ne03),
++    };
++
++    ggml_metal_encoder_set_pipeline(enc, pipeline);
++    ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
++    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[0]), 1);
++    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[1]), 2);
++    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(dst),        3);
++    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(res),        4);
++
++    ggml_metal_encoder_set_threadgroup_memory_size(enc, pipeline.smem, 0);
++
++    const int rows0 = pipeline.nr0;
++
++    ggml_metal_encoder_dispatch_threadgroups(enc, (ne01 + rows0 - 1)/rows0, 1, ne12*ne13, 32, pipeline.nsg, 1);
++
++    return n_fuse;
++}
++
+ // the generic mat-vec kernel, or its 2-row Q4_0 variant if nc
+ static int ggml_metal_op_mul_mat_mv(ggml_metal_op_t ctx, int idx) {
+     ggml_tensor * op = ctx->node(idx);
+@@ -3236,6 +3299,12 @@ static int ggml_metal_op_mul_mat_impl(ggml_metal_op_t ctx, int idx) {
+         return ggml_metal_op_fwht(ctx, idx);
+     }
+ 
++    if (props_dev->has_simdgroup_reduction &&
++        props_dev->max_theadgroup_memory_size >= 16384 &&
++        ggml_metal_op_mul_mat_use_q1_lut(op)) {
++        return ggml_metal_op_mul_mat_q1_lut(ctx, idx);
++    }
++
+     if (props_dev->has_simdgroup_mm && ggml_metal_op_mul_mat_use_mma(op)) {
+         return ggml_metal_op_mul_mat_mma(ctx, idx);
+     }
+diff --git a/ggml/src/ggml-metal/kernels/mul_mv.metal b/ggml/src/ggml-metal/kernels/mul_mv.metal
+index 9071ad7..23f2fd8 100644
+--- a/ggml/src/ggml-metal/kernels/mul_mv.metal
++++ b/ggml/src/ggml-metal/kernels/mul_mv.metal
+@@ -382,6 +382,500 @@ kernel void kernel_mul_mv_q1_0_f32(
+     kernel_mul_mv_q1_0_f32_impl<N_R0_Q1_0, constant ggml_metal_kargs_mul_mv &>(args, src0, src1, dst, nullptr, tgpig, tiisg, sgitg);
+ }
+ 
++// LUT-based Q1_0 matmul for small batch B = 1..8.
++// block_q1_0 is 18 bytes (half d + uint8_t qs[16] = 128 1-bit weights = 32 4-bit nibbles).
++// Each row-group has 8 lanes; each lane owns 2 bytes (4 nibbles = 16 weights).
++// The 32x16 nibble LUT is built in FP32 and stored in FP16 (half/half2/half4) in double-buffered
++// threadgroup memory (<= 16 KB for all B=1..8 -> 1 barrier per K-tile), using antisymmetry
++// lut[n][nib ^ 15] = -lut[n][nib]. Block sums are accumulated in FP32, then reduced across 8 lanes
++// via 3 simd_shuffle_xor steps (no end-of-K barrier).
++
++constant short FC_q1_lut_ne12 [[function_constant(FC_MUL_MV_Q1_LUT + 0)]];
++constant short FC_q1_lut_r2   [[function_constant(FC_MUL_MV_Q1_LUT + 1)]];
++constant short FC_q1_lut_r3   [[function_constant(FC_MUL_MV_Q1_LUT + 2)]];
++constant bool  FC_q1_lut_add  [[function_constant(FC_MUL_MV_Q1_LUT + 3)]];
++
++inline float q1_lut_sum4(device const float * y, float s0, float s1, float s2) {
++    return fma(s0, y[0], fma(s1, y[1], fma(s2, y[2], -y[3])));
++}
++
++template<typename T>
++inline T q1_lut_reduce8(T v) {
++    v += simd_shuffle_xor(v, 1);
++    v += simd_shuffle_xor(v, 2);
++    v += simd_shuffle_xor(v, 4);
++    return v;
++}
++
++template<short N, typename H>
++inline H q1_lut_load_vec_h(device const char * yt, uint64_t nb11, float s0, float s1, float s2);
++
++template<>
++inline half q1_lut_load_vec_h<1, half>(device const char * yt, uint64_t nb11, float s0, float s1, float s2) {
++    (void) nb11;
++    return half(q1_lut_sum4((device const float *) yt, s0, s1, s2));
++}
++
++template<>
++inline half2 q1_lut_load_vec_h<2, half2>(device const char * yt, uint64_t nb11, float s0, float s1, float s2) {
++    const float c0 = q1_lut_sum4((device const float *) yt, s0, s1, s2); yt += nb11;
++    const float c1 = q1_lut_sum4((device const float *) yt, s0, s1, s2);
++    return half2(c0, c1);
++}
++
++template<>
++inline half4 q1_lut_load_vec_h<3, half4>(device const char * yt, uint64_t nb11, float s0, float s1, float s2) {
++    const float c0 = q1_lut_sum4((device const float *) yt, s0, s1, s2); yt += nb11;
++    const float c1 = q1_lut_sum4((device const float *) yt, s0, s1, s2); yt += nb11;
++    const float c2 = q1_lut_sum4((device const float *) yt, s0, s1, s2);
++    return half4(c0, c1, c2, 0.0f);
++}
++
++template<>
++inline half4 q1_lut_load_vec_h<4, half4>(device const char * yt, uint64_t nb11, float s0, float s1, float s2) {
++    const float c0 = q1_lut_sum4((device const float *) yt, s0, s1, s2); yt += nb11;
++    const float c1 = q1_lut_sum4((device const float *) yt, s0, s1, s2); yt += nb11;
++    const float c2 = q1_lut_sum4((device const float *) yt, s0, s1, s2); yt += nb11;
++    const float c3 = q1_lut_sum4((device const float *) yt, s0, s1, s2);
++    return half4(c0, c1, c2, c3);
++}
++
++template<short N, typename T>
++inline void q1_lut_store_vec(device float * dst_f32, device const float * res_f32, int ne0, int row, short t0, T v);
++
++template<>
++inline void q1_lut_store_vec<1, float>(device float * dst_f32, device const float * res_f32, int ne0, int row, short t0, float v) {
++    const uint64_t i = (uint64_t) t0 * ne0 + row;
++    dst_f32[i] = FC_q1_lut_add ? (v + res_f32[i]) : v;
++}
++
++template<>
++inline void q1_lut_store_vec<2, float2>(device float * dst_f32, device const float * res_f32, int ne0, int row, short t0, float2 v) {
++    const uint64_t i0 = (uint64_t) (t0 + 0) * ne0 + row;
++    const uint64_t i1 = (uint64_t) (t0 + 1) * ne0 + row;
++    dst_f32[i0] = FC_q1_lut_add ? (v.x + res_f32[i0]) : v.x;
++    dst_f32[i1] = FC_q1_lut_add ? (v.y + res_f32[i1]) : v.y;
++}
++
++template<>
++inline void q1_lut_store_vec<3, float4>(device float * dst_f32, device const float * res_f32, int ne0, int row, short t0, float4 v) {
++    const uint64_t i0 = (uint64_t) (t0 + 0) * ne0 + row;
++    const uint64_t i1 = (uint64_t) (t0 + 1) * ne0 + row;
++    const uint64_t i2 = (uint64_t) (t0 + 2) * ne0 + row;
++    dst_f32[i0] = FC_q1_lut_add ? (v.x + res_f32[i0]) : v.x;
++    dst_f32[i1] = FC_q1_lut_add ? (v.y + res_f32[i1]) : v.y;
++    dst_f32[i2] = FC_q1_lut_add ? (v.z + res_f32[i2]) : v.z;
++}
++
++template<>
++inline void q1_lut_store_vec<4, float4>(device float * dst_f32, device const float * res_f32, int ne0, int row, short t0, float4 v) {
++    const uint64_t i0 = (uint64_t) (t0 + 0) * ne0 + row;
++    const uint64_t i1 = (uint64_t) (t0 + 1) * ne0 + row;
++    const uint64_t i2 = (uint64_t) (t0 + 2) * ne0 + row;
++    const uint64_t i3 = (uint64_t) (t0 + 3) * ne0 + row;
++    dst_f32[i0] = FC_q1_lut_add ? (v.x + res_f32[i0]) : v.x;
++    dst_f32[i1] = FC_q1_lut_add ? (v.y + res_f32[i1]) : v.y;
++    dst_f32[i2] = FC_q1_lut_add ? (v.z + res_f32[i2]) : v.z;
++    dst_f32[i3] = FC_q1_lut_add ? (v.w + res_f32[i3]) : v.w;
++}
++
++typedef void (kernel_mul_mv_q1_0_lut_t)(
++        constant ggml_metal_kargs_mul_mv_ext & args,
++        device const char * src0,
++        device const char * src1,
++        device       char * dst,
++        device const char * src2,
++        threadgroup  char * shmem [[threadgroup(0)]],
++        uint3  tgpig[[threadgroup_position_in_grid]],
++        ushort tiisg[[thread_index_in_simdgroup]],
++        ushort sgitg[[simdgroup_index_in_threadgroup]]);
++
++// Specialized B = 1 Q1_0 LUT kernel: NSG = 4 (128 threads = 16 row-groups), RPT = 4 (64 rows/TG),
++// KB = 4 blocks per barrier in double-buffered half shmem (8 KB -> 4x fewer barriers, 72 B contiguous row reads).
++[[host_name("kernel_mul_mv_q1_0_lut_f32_b1")]]
++kernel void kernel_mul_mv_q1_0_lut_f32_b1(
++        constant ggml_metal_kargs_mul_mv_ext & args,
++        device const char * src0,
++        device const char * src1,
++        device       char * dst,
++        device const char * src2,
++        threadgroup  char * shmem [[threadgroup(0)]],
++        uint3  tgpig[[threadgroup_position_in_grid]],
++        ushort tiisg[[thread_index_in_simdgroup]],
++        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
++    constexpr short NSG        = 4;
++    constexpr short ROW_GROUPS = NSG * 4; // 16
++    constexpr short RPT        = 4;
++
++    const ushort tid       = sgitg * 32 + tiisg; // 0..127
++    const ushort lane_k    = tiisg & 7;          // 0..7
++    const ushort row_group = sgitg * 4 + (tiisg >> 3); // 0..15
++
++    const uint im  = tgpig.z;
++    const uint i12 = im % (uint) FC_q1_lut_ne12;
++    const uint i13 = im / (uint) FC_q1_lut_ne12;
++
++    const uint64_t offset0 = (uint64_t) (i12 / (uint) FC_q1_lut_r2) * args.nb02
++                           + (uint64_t) (i13 / (uint) FC_q1_lut_r3) * args.nb03;
++    const uint64_t offset1 = (uint64_t) i12 * args.nb12 + (uint64_t) i13 * args.nb13;
++
++    const int nb = args.ne00 >> 7;
++
++    device const char * x_rows[RPT];
++    {
++        const int base_row = (int) tgpig.x * (ROW_GROUPS * RPT) + (int) row_group;
++        const int max_row  = args.ne01 - 1;
++        FOR_UNROLL (short r = 0; r < RPT; ++r) {
++            const int row = min(base_row + r * ROW_GROUPS, max_row);
++            x_rows[r] = src0 + offset0 + (uint64_t) row * args.nb01;
++        }
++    }
++
++    const ushort lut_n0   = tid >> 3; // 0..15 (thread builds nibble lut_n0 and lut_n0 + 16)
++    const ushort lut_idx0 = lut_n0 * 16 + lane_k;
++
++    const float s0 = (lane_k & 1) ? 1.0f : -1.0f;
++    const float s1 = (lane_k & 2) ? 1.0f : -1.0f;
++    const float s2 = (lane_k & 4) ? 1.0f : -1.0f;
++
++    device const char * y_n = src1 + offset1 + (uint64_t) lut_n0 * (4 * sizeof(float));
++
++    threadgroup half * lut_base = (threadgroup half *) shmem;
++    const ushort lane_lut_off   = lane_k * 64;
++    const ushort qs_u16_idx     = 1 + lane_k;
++
++    float acc[RPT];
++    FOR_UNROLL (short r = 0; r < RPT; ++r) {
++        acc[r] = 0.0f;
++    }
++
++    int ib  = 0;
++    int buf = 0;
++
++    // 4 blocks per barrier (4 x 512 half = 4 KB per half-buffer, 8 KB double-buffered)
++    for (; ib + 4 <= nb; ib += 4) {
++        threadgroup half * lut = lut_base + (buf ? 2048 : 0);
++
++        FOR_UNROLL (short k = 0; k < 4; ++k) {
++            threadgroup half * lk = lut + k * 512;
++            const half v0 = half(q1_lut_sum4((device const float *) (y_n + k * (QK1_0 * sizeof(float))),       s0, s1, s2));
++            const half v1 = half(q1_lut_sum4((device const float *) (y_n + k * (QK1_0 * sizeof(float)) + 256), s0, s1, s2));
++            lk[lut_idx0]              =  v0;
++            lk[lut_idx0 ^ 15]         = -v0;
++            lk[lut_idx0 + 256]        =  v1;
++            lk[(lut_idx0 + 256) ^ 15] = -v1;
++        }
++
++        threadgroup_barrier(mem_flags::mem_threadgroup);
++
++        threadgroup const half * lut_lane = lut + lane_lut_off;
++
++        FOR_UNROLL (short r = 0; r < RPT; ++r) {
++            device const char * xr = x_rows[r];
++            FOR_UNROLL (short k = 0; k < 4; ++k) {
++                device const ushort * xbu = (device const ushort *) (xr + k * sizeof(block_q1_0));
++                const float  d = float(as_type<half>(xbu[0]));
++                const ushort w = xbu[qs_u16_idx];
++                threadgroup const half * lk = lut_lane + k * 512;
++                half sum = lk[      (w        & 15)];
++                sum     += lk[16 + ((w >> 4)  & 15)];
++                sum     += lk[32 + ((w >> 8)  & 15)];
++                sum     += lk[48 +  (w >> 12)];
++                acc[r] = fma(d, float(sum), acc[r]);
++            }
++            x_rows[r] = xr + 4 * sizeof(block_q1_0);
++        }
++
++        y_n += 4 * (QK1_0 * sizeof(float));
++        buf ^= 1;
++    }
++
++    // Tail for nb % 4 != 0 (1 block per barrier, reusing the same double-buffered shmem)
++    for (; ib < nb; ++ib) {
++        threadgroup half * lut = lut_base + (buf ? 2048 : 0);
++
++        const half v0 = half(q1_lut_sum4((device const float *) (y_n),       s0, s1, s2));
++        const half v1 = half(q1_lut_sum4((device const float *) (y_n + 256), s0, s1, s2));
++        lut[lut_idx0]              =  v0;
++        lut[lut_idx0 ^ 15]         = -v0;
++        lut[lut_idx0 + 256]        =  v1;
++        lut[(lut_idx0 + 256) ^ 15] = -v1;
++
++        threadgroup_barrier(mem_flags::mem_threadgroup);
++
++        threadgroup const half * lk = lut + lane_lut_off;
++
++        FOR_UNROLL (short r = 0; r < RPT; ++r) {
++            device const ushort * xbu = (device const ushort *) x_rows[r];
++            const float  d = float(as_type<half>(xbu[0]));
++            const ushort w = xbu[qs_u16_idx];
++            const half sum = (lk[      (w        & 15)] + lk[16 + ((w >> 4) & 15)])
++                           + (lk[32 + ((w >> 8)  & 15)] + lk[48 +  (w >> 12)]);
++            acc[r] = fma(d, float(sum), acc[r]);
++            x_rows[r] += sizeof(block_q1_0);
++        }
++
++        y_n += QK1_0 * sizeof(float);
++        buf ^= 1;
++    }
++
++    FOR_UNROLL (short r = 0; r < RPT; ++r) {
++        acc[r] = q1_lut_reduce8(acc[r]);
++    }
++
++    if (lane_k == 0) {
++        const int base_row = (int) tgpig.x * (ROW_GROUPS * RPT) + (int) (sgitg * 4 + (tiisg >> 3));
++        device       float * dst_f32 = (device       float *) dst  + (uint64_t) im * args.ne0 * args.ne1;
++        device const float * res_f32 = (device const float *) src2 + (uint64_t) im * args.ne0 * args.ne1;
++
++        FOR_UNROLL (short r = 0; r < RPT; ++r) {
++            const int row = base_row + r * ROW_GROUPS;
++            if (row < args.ne01) {
++                q1_lut_store_vec<1, float>(dst_f32, res_f32, args.ne0, row, 0, acc[r]);
++            }
++        }
++    }
++}
++
++// Single-group double-buffered FP16-LUT Q1_0 kernel for B = 2..4
++template<short B, typename T0, typename H0, short RPT>
++kernel void kernel_mul_mv_q1_0_lut_1g_f32(
++        constant ggml_metal_kargs_mul_mv_ext & args,
++        device const char * src0,
++        device const char * src1,
++        device       char * dst,
++        device const char * src2,
++        threadgroup  char * shmem [[threadgroup(0)]],
++        uint3  tgpig[[threadgroup_position_in_grid]],
++        ushort tiisg[[thread_index_in_simdgroup]],
++        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
++    constexpr short NSG        = 8;
++    constexpr short ROW_GROUPS = NSG * 4; // 32
++
++    const ushort tid       = sgitg * 32 + tiisg;
++    const ushort lane_k    = tiisg & 7;
++    const ushort row_group = sgitg * 4 + (tiisg >> 3);
++
++    const uint im  = tgpig.z;
++    const uint i12 = im % (uint) FC_q1_lut_ne12;
++    const uint i13 = im / (uint) FC_q1_lut_ne12;
++
++    const uint64_t offset0 = (uint64_t) (i12 / (uint) FC_q1_lut_r2) * args.nb02
++                           + (uint64_t) (i13 / (uint) FC_q1_lut_r3) * args.nb03;
++    const uint64_t offset1 = (uint64_t) i12 * args.nb12 + (uint64_t) i13 * args.nb13;
++
++    const int nb = args.ne00 >> 7;
++
++    device const char * x_rows[RPT];
++    {
++        const int base_row = (int) tgpig.x * (ROW_GROUPS * RPT) + (int) row_group;
++        const int max_row  = args.ne01 - 1;
++        FOR_UNROLL (short r = 0; r < RPT; ++r) {
++            const int row = min(base_row + r * ROW_GROUPS, max_row);
++            x_rows[r] = src0 + offset0 + (uint64_t) row * args.nb01;
++        }
++    }
++
++    const ushort lut_n    = tid >> 3; // 0..31
++    const ushort lut_idx0 = lut_n * 16 + lane_k; // lane_k == tid & 7 (0..7)
++
++    const float s0 = (lane_k & 1) ? 1.0f : -1.0f;
++    const float s1 = (lane_k & 2) ? 1.0f : -1.0f;
++    const float s2 = (lane_k & 4) ? 1.0f : -1.0f;
++
++    device const char * y_n = src1 + offset1 + (uint64_t) lut_n * (4 * sizeof(float));
++
++    threadgroup H0 * lut0_base = (threadgroup H0 *) shmem;
++    const ushort lane_lut_off  = lane_k * 64;
++    const ushort qs_u16_idx    = 1 + lane_k;
++
++    T0 acc0[RPT];
++    FOR_UNROLL (short r = 0; r < RPT; ++r) {
++        acc0[r] = T0(0.0f);
++    }
++
++    for (int ib = 0; ib < nb; ++ib) {
++        threadgroup H0 * lut0 = lut0_base + ((ib & 1) ? 512 : 0);
++
++        const H0 v0 = q1_lut_load_vec_h<B, H0>(y_n, args.nb11, s0, s1, s2);
++        lut0[lut_idx0]      =  v0;
++        lut0[lut_idx0 ^ 15] = -v0;
++
++        threadgroup_barrier(mem_flags::mem_threadgroup);
++
++        threadgroup const H0 * lut0_lane = lut0 + lane_lut_off;
++
++        FOR_UNROLL (short r = 0; r < RPT; ++r) {
++            device const ushort * xbu = (device const ushort *) x_rows[r];
++            const float  d = float(as_type<half>(xbu[0]));
++            const ushort w = xbu[qs_u16_idx];
++
++            H0 sum0 = lut0_lane[      (w        & 15)];
++            sum0   += lut0_lane[16 + ((w >> 4)  & 15)];
++            sum0   += lut0_lane[32 + ((w >> 8)  & 15)];
++            sum0   += lut0_lane[48 +  (w >> 12)];
++            acc0[r] = fma(T0(d), T0(sum0), acc0[r]);
++
++            x_rows[r] += sizeof(block_q1_0);
++        }
++
++        y_n += QK1_0 * sizeof(float);
++    }
++
++    FOR_UNROLL (short r = 0; r < RPT; ++r) {
++        acc0[r] = q1_lut_reduce8(acc0[r]);
++    }
++
++    if (lane_k == 0) {
++        const int base_row = (int) tgpig.x * (ROW_GROUPS * RPT) + (int) (sgitg * 4 + (tiisg >> 3));
++        device       float * dst_f32 = (device       float *) dst  + (uint64_t) im * args.ne0 * args.ne1;
++        device const float * res_f32 = (device const float *) src2 + (uint64_t) im * args.ne0 * args.ne1;
++
++        FOR_UNROLL (short r = 0; r < RPT; ++r) {
++            const int row = base_row + r * ROW_GROUPS;
++            if (row < args.ne01) {
++                q1_lut_store_vec<B, T0>(dst_f32, res_f32, args.ne0, row, 0, acc0[r]);
++            }
++        }
++    }
++}
++
++// Dual-group double-buffered FP16-LUT Q1_0 kernel for B = 5..8
++// (group 0 = tokens 0..3 as half4/float4, group 1 = tokens 4..B-1 as H1/T1; 10..16 KB total shmem -> 1 barrier/block)
++template<short B1, typename T1, typename H1, short RPT>
++kernel void kernel_mul_mv_q1_0_lut_2g_f32(
++        constant ggml_metal_kargs_mul_mv_ext & args,
++        device const char * src0,
++        device const char * src1,
++        device       char * dst,
++        device const char * src2,
++        threadgroup  char * shmem [[threadgroup(0)]],
++        uint3  tgpig[[threadgroup_position_in_grid]],
++        ushort tiisg[[thread_index_in_simdgroup]],
++        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
++    constexpr short NSG        = 8;
++    constexpr short ROW_GROUPS = NSG * 4; // 32
++
++    const ushort tid       = sgitg * 32 + tiisg;
++    const ushort lane_k    = tiisg & 7;
++    const ushort row_group = sgitg * 4 + (tiisg >> 3);
++
++    const uint im  = tgpig.z;
++    const uint i12 = im % (uint) FC_q1_lut_ne12;
++    const uint i13 = im / (uint) FC_q1_lut_ne12;
++
++    const uint64_t offset0 = (uint64_t) (i12 / (uint) FC_q1_lut_r2) * args.nb02
++                           + (uint64_t) (i13 / (uint) FC_q1_lut_r3) * args.nb03;
++    const uint64_t offset1 = (uint64_t) i12 * args.nb12 + (uint64_t) i13 * args.nb13;
++
++    const int nb = args.ne00 >> 7;
++
++    device const char * x_rows[RPT];
++    {
++        const int base_row = (int) tgpig.x * (ROW_GROUPS * RPT) + (int) row_group;
++        const int max_row  = args.ne01 - 1;
++        FOR_UNROLL (short r = 0; r < RPT; ++r) {
++            const int row = min(base_row + r * ROW_GROUPS, max_row);
++            x_rows[r] = src0 + offset0 + (uint64_t) row * args.nb01;
++        }
++    }
++
++    const ushort lut_n    = tid >> 3; // 0..31
++    const ushort lut_idx0 = lut_n * 16 + lane_k; // lane_k == tid & 7 (0..7)
++
++    const float s0 = (lane_k & 1) ? 1.0f : -1.0f;
++    const float s1 = (lane_k & 2) ? 1.0f : -1.0f;
++    const float s2 = (lane_k & 4) ? 1.0f : -1.0f;
++
++    device const char * y_n = src1 + offset1 + (uint64_t) lut_n * (4 * sizeof(float));
++
++    threadgroup half4 * lut0_base = (threadgroup half4 *) shmem;
++    threadgroup H1    * lut1_base = (threadgroup H1    *) (shmem + 2 * 512 * sizeof(half4));
++
++    const ushort lane_lut_off = lane_k * 64;
++    const ushort qs_u16_idx   = 1 + lane_k;
++
++    float4 acc0[RPT];
++    T1     acc1[RPT];
++    FOR_UNROLL (short r = 0; r < RPT; ++r) {
++        acc0[r] = float4(0.0f);
++        acc1[r] = T1(0.0f);
++    }
++
++    for (int ib = 0; ib < nb; ++ib) {
++        const ushort buf_off = (ib & 1) ? 512 : 0;
++        threadgroup half4 * lut0 = lut0_base + buf_off;
++        threadgroup H1    * lut1 = lut1_base + buf_off;
++
++        const half4 v0 = q1_lut_load_vec_h<4,  half4>(y_n,                     args.nb11, s0, s1, s2);
++        lut0[lut_idx0]      =  v0;
++        lut0[lut_idx0 ^ 15] = -v0;
++
++        const H1 v1 = q1_lut_load_vec_h<B1, H1>(y_n + 4 * args.nb11, args.nb11, s0, s1, s2);
++        lut1[lut_idx0]      =  v1;
++        lut1[lut_idx0 ^ 15] = -v1;
++
++        threadgroup_barrier(mem_flags::mem_threadgroup);
++
++        threadgroup const half4 * lut0_lane = lut0 + lane_lut_off;
++        threadgroup const H1    * lut1_lane = lut1 + lane_lut_off;
++
++        FOR_UNROLL (short r = 0; r < RPT; ++r) {
++            device const ushort * xbu = (device const ushort *) x_rows[r];
++            const float  d = float(as_type<half>(xbu[0]));
++            const ushort w = xbu[qs_u16_idx];
++
++            const ushort n0 =  w        & 15;
++            const ushort n1 = (w >>  4) & 15;
++            const ushort n2 = (w >>  8) & 15;
++            const ushort n3 =  w >> 12;
++
++            half4 sum0 = lut0_lane[     n0];
++            sum0      += lut0_lane[16 + n1];
++            sum0      += lut0_lane[32 + n2];
++            sum0      += lut0_lane[48 + n3];
++            acc0[r] = fma(float4(d), float4(sum0), acc0[r]);
++
++            H1 sum1 = lut1_lane[     n0];
++            sum1   += lut1_lane[16 + n1];
++            sum1   += lut1_lane[32 + n2];
++            sum1   += lut1_lane[48 + n3];
++            acc1[r] = fma(T1(d), T1(sum1), acc1[r]);
++
++            x_rows[r] += sizeof(block_q1_0);
++        }
++
++        y_n += QK1_0 * sizeof(float);
++    }
++
++    FOR_UNROLL (short r = 0; r < RPT; ++r) {
++        acc0[r] = q1_lut_reduce8(acc0[r]);
++        acc1[r] = q1_lut_reduce8(acc1[r]);
++    }
++
++    if (lane_k == 0) {
++        const int base_row = (int) tgpig.x * (ROW_GROUPS * RPT) + (int) (sgitg * 4 + (tiisg >> 3));
++        device       float * dst_f32 = (device       float *) dst  + (uint64_t) im * args.ne0 * args.ne1;
++        device const float * res_f32 = (device const float *) src2 + (uint64_t) im * args.ne0 * args.ne1;
++
++        FOR_UNROLL (short r = 0; r < RPT; ++r) {
++            const int row = base_row + r * ROW_GROUPS;
++            if (row < args.ne01) {
++                q1_lut_store_vec<4,  float4>(dst_f32, res_f32, args.ne0, row, 0, acc0[r]);
++                q1_lut_store_vec<B1, T1    >(dst_f32, res_f32, args.ne0, row, 4, acc1[r]);
++            }
++        }
++    }
++}
++
++template [[host_name("kernel_mul_mv_q1_0_lut_f32_b2")]] kernel kernel_mul_mv_q1_0_lut_t kernel_mul_mv_q1_0_lut_1g_f32<2, float2, half2, 4>;
++template [[host_name("kernel_mul_mv_q1_0_lut_f32_b3")]] kernel kernel_mul_mv_q1_0_lut_t kernel_mul_mv_q1_0_lut_1g_f32<3, float4, half4, 4>;
++template [[host_name("kernel_mul_mv_q1_0_lut_f32_b4")]] kernel kernel_mul_mv_q1_0_lut_t kernel_mul_mv_q1_0_lut_1g_f32<4, float4, half4, 4>;
++template [[host_name("kernel_mul_mv_q1_0_lut_f32_b5")]] kernel kernel_mul_mv_q1_0_lut_t kernel_mul_mv_q1_0_lut_2g_f32<1, float,  half,  4>;
++template [[host_name("kernel_mul_mv_q1_0_lut_f32_b6")]] kernel kernel_mul_mv_q1_0_lut_t kernel_mul_mv_q1_0_lut_2g_f32<2, float2, half2, 4>;
++template [[host_name("kernel_mul_mv_q1_0_lut_f32_b7")]] kernel kernel_mul_mv_q1_0_lut_t kernel_mul_mv_q1_0_lut_2g_f32<3, float4, half4, 4>;
++template [[host_name("kernel_mul_mv_q1_0_lut_f32_b8")]] kernel kernel_mul_mv_q1_0_lut_t kernel_mul_mv_q1_0_lut_2g_f32<4, float4, half4, 4>;
++
+ template<int nr0, typename args_t>
+ void kernel_mul_mv_q2_0_f32_impl(
+         args_t args,
+-- 
+2.50.1 (Apple Git-155)
+

@@ -1,0 +1,165 @@
+From f40348a8df99f7dc00566adca52dae5f832c036b Mon Sep 17 00:00:00 2001
+From: Juni Kim <junikimm717@gmail.com>
+Date: Sun, 20 Dec 2026 05:58:24 -0500
+Subject: [PATCH 28/31] llama : MTP draft backend sampling over the output
+ shortlist (LLAMA_DRAFT_SAMPLE_SHORTLIST)
+
+Port candidate patch 0002 cleanly onto 1f4fb04 and skip SET_ROWS scatter
+into the full 248K vocab row when every unique sequence in the ubatch uses
+a backend sampler.
+
+With LLAMA_OUTPUT_SHORTLIST_K, the MTP draft context's backend samplers read
+the k exactly rescored logits (t_logits_sl) and map back through their token
+ids (t_logits_sl_ids), avoiding PAD copy and full-vocab top-k, and avoiding
+SET_ROWS when decode_impl does not need raw logits. Guarded by
+res->t_logits == res->t_logits_sl_full so models with post-matmul logit
+transforms (e.g. softcapping) safely fall back to the full row.
+Off: LLAMA_DRAFT_SAMPLE_SHORTLIST=0
+---
+ src/llama-graph.cpp | 55 +++++++++++++++++++++++++++++++++++++++++----
+ src/llama-graph.h   |  8 +++++++
+ 2 files changed, 59 insertions(+), 4 deletions(-)
+
+diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
+index 1c654c9..77ad8de 100644
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -1638,6 +1638,10 @@ void llm_graph_result::reset() {
+     t_embd_span   = nullptr;
+     t_h_nextn     = nullptr;
+ 
++    t_logits_sl      = nullptr;
++    t_logits_sl_ids  = nullptr;
++    t_logits_sl_full = nullptr;
++
+     t_layer_inp.resize(LLAMA_MAX_LAYERS + 1);
+     std::fill(t_layer_inp.begin(), t_layer_inp.end(), nullptr);
+ 
+@@ -1960,6 +1964,9 @@ ggml_tensor * llm_graph_context::build_lora_mm(
+             ggml_tensor * full_3d = ggml_set_rows(ctx0, base_3d, sub_logits, top_idx);
+             ggml_tensor * res = ggml_reshape_2d(ctx0, full_3d, n_vocab, n_tok);
+             prec_policy.apply(res, w);
++            this->res->t_logits_sl      = ggml_reshape_2d(ctx0, sub_logits, k, n_tok);
++            this->res->t_logits_sl_ids  = top_idx;
++            this->res->t_logits_sl_full = res;
+             return res;
+         }
+     }
+@@ -4796,6 +4803,27 @@ void llm_graph_context::build_pooling(
+     ggml_build_forward_expand(gf, cur);
+ }
+ 
++bool llm_graph_context::use_draft_shortlist_sampling() const {
++    // MTP draft context with the output shortlist: the backend samplers see only the k exactly rescored logits and
++    // map back through their token ids, instead of the full row in which the other tokens hold the 1-bit estimates
++    // (a top-k over k entries instead of n_vocab, no PAD copy, and no SET_ROWS scatter when all sequences use
++    // backend sampling). Differs from the full row only if an unlisted estimate beats an exact top-k logit.
++    // Off: LLAMA_DRAFT_SAMPLE_SHORTLIST=0
++    static const bool sl_enabled = [] {
++        const char * e = getenv("LLAMA_DRAFT_SAMPLE_SHORTLIST");
++        return e == nullptr || *e == '\0' || atoi(e) != 0;
++    }();
++    return sl_enabled &&
++        cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP &&
++        !samplers.empty() &&
++        res->t_logits != nullptr &&
++        res->t_logits == res->t_logits_sl_full &&
++        res->t_logits_sl != nullptr &&
++        res->t_logits_sl_ids != nullptr &&
++        res->t_logits_sl->ne[1] >= 1 &&
++        res->t_logits_sl->ne[1] == res->t_logits->ne[1];
++}
++
+ void llm_graph_context::build_logits() const {
+     // a pooled embeddings context outputs one vector per sequence, so its graph skips the LM head
+     // the dense modules mark an embedding model: its outputs are the projected rows, see build_dense_out()
+@@ -4804,8 +4832,21 @@ void llm_graph_context::build_logits() const {
+         res->t_logits = nullptr;
+     }
+ 
++    // when MTP backend sampling reads the shortlist directly and every sequence in the ubatch has a backend
++    // sampler, nothing reads the full-vocab scattered row (decode skips raw logits copy), so skip SET_ROWS
++    bool skip_full_logits = false;
++    if (use_draft_shortlist_sampling() && n_outputs > 0 && ubatch.n_seqs_unq > 0 && cparams.n_outputs_max_per_seq > 0) {
++        skip_full_logits = true;
++        for (uint32_t s = 0; s < ubatch.n_seqs_unq; ++s) {
++            if (samplers.find(ubatch.seq_id_unq[s]) == samplers.end()) {
++                skip_full_logits = false;
++                break;
++            }
++        }
++    }
++
+     // the models declare t_logits without expanding it, so the LM head is computed only when it is expanded here
+-    if (res->t_logits != nullptr) {
++    if (res->t_logits != nullptr && !skip_full_logits) {
+         ggml_build_forward_expand(gf, res->t_logits);
+     }
+ }
+@@ -4864,8 +4905,10 @@ void llm_graph_context::build_sampling() const {
+         return;
+     }
+ 
++    const bool use_sl = use_draft_shortlist_sampling();
++
+     std::array<ggml_tensor *, 2> outs;
+-    outs[0] = res->t_logits;
++    outs[0] = use_sl ? res->t_logits_sl : res->t_logits;
+ 
+     auto inp_sampling = std::make_unique<llm_graph_input_sampling>(samplers);
+     res->add_input(std::move(inp_sampling));
+@@ -4887,7 +4930,9 @@ void llm_graph_context::build_sampling() const {
+     GGML_ASSERT(res->t_logits != nullptr && "missing t_logits tensor");
+ 
+     // the padding row gives the chains without a row of the ubatch a valid input, even with no output at all
+-    ggml_tensor * logits_t = ggml_pad(ctx0, res->t_logits, 0, 1, 0, 0);
++    // (the shortlist is built only for 1 or more rows, so its row 0 always exists)
++    ggml_tensor * logits_t = use_sl ? res->t_logits_sl     : ggml_pad(ctx0, res->t_logits, 0, 1, 0, 0);
++    ggml_tensor * ids_t    = use_sl ? res->t_logits_sl_ids : nullptr;
+ 
+     for (const auto & entry : samplers) {
+         if (entry.second->iface->backend_reset) {
+@@ -4911,11 +4956,13 @@ void llm_graph_context::build_sampling() const {
+             ggml_tensor * logits_seq = ggml_view_1d(ctx0, logits_t, logits_t->ne[0], row * logits_t->nb[1]);
+             ggml_format_name(logits_seq, "logits_seq_%d_%u", seq_id, i);
+ 
++            ggml_tensor * ids_seq = ids_t ? ggml_view_1d(ctx0, ids_t, ids_t->ne[0], row * ids_t->nb[1]) : nullptr;
++
+             struct llama_sampler_data data = {
+                 /*.logits       =*/ logits_seq,
+                 /*.probs        =*/ nullptr,
+                 /*.sampled      =*/ nullptr,
+-                /*.candidates   =*/ nullptr,
++                /*.candidates   =*/ ids_seq,
+             };
+ 
+             assert(sampler->iface->backend_apply);
+diff --git a/src/llama-graph.h b/src/llama-graph.h
+index c4cf62d..6b1c088 100644
+--- a/src/llama-graph.h
++++ b/src/llama-graph.h
+@@ -1075,6 +1075,12 @@ public:
+     ggml_tensor * t_embd_span   = nullptr; // [n_embd_out or 1, n_pooled], one row per span
+     ggml_tensor * t_h_nextn     = nullptr; // [n_embd, n_outputs] hidden state before final output norm
+ 
++    // output shortlist (LLAMA_OUTPUT_SHORTLIST_K): the exactly rescored logits [k, n_outputs],
++    // their token ids, and the scattered full-vocab tensor returned by build_lora_mm
++    ggml_tensor * t_logits_sl      = nullptr;
++    ggml_tensor * t_logits_sl_ids  = nullptr;
++    ggml_tensor * t_logits_sl_full = nullptr;
++
+     std::vector<ggml_tensor *> t_layer_inp;
+ 
+     std::vector<ggml_tensor *> t_sampled;
+@@ -1638,6 +1644,8 @@ struct llm_graph_context {
+             ggml_tensor * dense_2,
+             ggml_tensor * dense_2_b,
+             ggml_tensor * dense_3) const;
++
++    bool use_draft_shortlist_sampling() const;
+ };
+ 
+ // TODO: better name
+-- 
+2.50.1 (Apple Git-155)
+

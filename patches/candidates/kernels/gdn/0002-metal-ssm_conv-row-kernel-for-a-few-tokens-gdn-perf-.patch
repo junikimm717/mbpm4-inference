@@ -1,0 +1,58 @@
+From 7164dd856590860d2750667fdc4b54cbd4a32336 Mon Sep 17 00:00:00 2001
+From: Juni Kim <junikimm717@gmail.com>
+Date: Sat, 19 Dec 2026 02:16:51 -0500
+Subject: [PATCH 2/3] metal : ssm_conv row kernel for a few tokens, gdn perf
+ cases
+
+The batched ssm_conv kernel runs ne01 threadgroups of only ne1 threads, which is
+slow for decode / spec-decode verify batches (it was used for any ne1 > 1). Batches
+of up to 16 tokens now take the row kernel (same arithmetic, bit-exact); prefill
+keeps the batched kernel. This also covers the conv of the replay (rollback) graph,
+which the GDN_CONV fusion does not match.
+Tuning knob: GGML_METAL_SSM_CONV_BATCHED_MIN (default 17; 2 restores the old choice).
+
+test-backend-ops perf: GATED_DELTA_NET at the qwen4exp shapes (16 q/k heads,
+32 v heads, d=128) for 1, 2, 4, 8 tokens.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01N3WvBbAGRV1kVwMBqmcUAo
+---
+ ggml/src/ggml-metal/ggml-metal-ops.cpp | 6 ++++--
+ tests/test-backend-ops/recurrent.cpp   | 4 ++++
+ 2 files changed, 8 insertions(+), 2 deletions(-)
+
+diff --git a/ggml/src/ggml-metal/ggml-metal-ops.cpp b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+index 3fa15ec..a192195 100644
+--- a/ggml/src/ggml-metal/ggml-metal-ops.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+@@ -2149,8 +2149,10 @@ int ggml_metal_op_ssm_conv(ggml_metal_op_t ctx, int idx) {
+ 
+     const ggml_metal_buffer_id bid_dst = ggml_metal_get_buffer_id(n_fuse > 1 ? ctx->node(idx + n_fuse - 1) : op);
+ 
+-    // Use batched kernel for prefill (ne1 > 1) to reduce threadgroup dispatch overhead
+-    const bool use_batched = (ne1 > 1);
++    // Use batched kernel for prefill to reduce threadgroup dispatch overhead. a few tokens (decode, spec-decode verify)
++    // take the row kernel: the batched one runs ne01 threadgroups of only ne1 threads there
++    static const int batched_min = getenv("GGML_METAL_SSM_CONV_BATCHED_MIN") ? atoi(getenv("GGML_METAL_SSM_CONV_BATCHED_MIN")) : 17;
++    const bool use_batched = (ne1 >= std::max(2, batched_min));
+ 
+     if (use_batched) {
+         // Determine the smallest power of 2 that's >= ne1, but <= 256
+diff --git a/tests/test-backend-ops/recurrent.cpp b/tests/test-backend-ops/recurrent.cpp
+index 5d874cb..e1a3fad 100644
+--- a/tests/test-backend-ops/recurrent.cpp
++++ b/tests/test-backend-ops/recurrent.cpp
+@@ -748,6 +748,10 @@ void add_perf_cases_recurrent(std::vector<std::unique_ptr<test_case>> & test_cas
+     for (int n : { 1, 2, 4 }) {
+         test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 16, 128, n, 1, 3));
+     }
++    // qwen4exp decode and spec-decode verify: 16 q/k heads, 32 v heads, d=128
++    for (int n : { 1, 2, 4, 8 }) {
++        test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 16, 128, n, 1, 2));
++    }
+     // PP: n_seq_tokens=64,256 (prompt processing)
+     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 32, 128, 64, 1));  // PP-64
+     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 32, 128, 256, 1)); // PP-256
+-- 
+2.50.1 (Apple Git-155)
+

@@ -1,0 +1,1111 @@
+From 34e4f2297bac23ec127ee5d76e3ea1cf24fd27ce Mon Sep 17 00:00:00 2001
+From: Juni Kim <junikimm717@gmail.com>
+Date: Sat, 19 Dec 2026 00:55:52 -0500
+Subject: [PATCH] metal : fuse the qwen4exp hc stage (hc_post+norm,
+ scale+silu+w_up matvec+hc_pre)
+
+Two fusions for the qwen4exp hyper-connection mix (decode / spec-decode verify):
+
+- HC_POST_NORM: SIGMOID + SCALE + DSV4_HC_POST + RMS_NORM + MUL -> kernel_hc_post_norm_f32
+  (gated hc_post of the previous block and the grouped 4-stream RMS norm in one dispatch,
+  one threadgroup per (stream, token), one float4 per thread). n_tokens <= 8.
+- HC_PRE_UP: [SCALE +] SILU + MUL_MAT (q5_K, K = 256) + DSV4_HC_PRE (gated) ->
+  kernel_hc_pre_up_q5_K_ni{1,2}: the 8-lane group q of a simdgroup computes gate row
+  q*n_embd + i, so a simdgroup owns the 4 gate rows of output i and reduces them with
+  shuffles; the gate never reaches memory. Threadgroup 0 also writes the fused SCALE output
+  (its tail is the hc inject). n_tokens 1..3; more tokens take the unfused path.
+
+Kill switches: GGML_METAL_NO_FUSE_HC_POST_NORM=1, GGML_METAL_NO_FUSE_HC_PRE_UP=1.
+Test: test-backend-ops -o QWEN4EXP_HC (n_embd 1024/2048, n_tokens 1..5, 8, 17).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01N3WvBbAGRV1kVwMBqmcUAo
+---
+ ggml/src/ggml-metal/ggml-metal-device.cpp |  24 ++
+ ggml/src/ggml-metal/ggml-metal-device.h   |   2 +
+ ggml/src/ggml-metal/ggml-metal-fusion.cpp | 261 +++++++++++++++++
+ ggml/src/ggml-metal/ggml-metal-fusion.h   |   2 +
+ ggml/src/ggml-metal/ggml-metal-impl.h     |  34 +++
+ ggml/src/ggml-metal/ggml-metal-ops.cpp    | 155 ++++++++++
+ ggml/src/ggml-metal/ggml-metal-ops.h      |   2 +
+ ggml/src/ggml-metal/kernels/mul_mv.metal  | 329 ++++++++++++++++++++++
+ tests/test-backend-ops/fusion.cpp         | 113 ++++++++
+ 9 files changed, 922 insertions(+)
+
+diff --git a/ggml/src/ggml-metal/ggml-metal-device.cpp b/ggml/src/ggml-metal/ggml-metal-device.cpp
+index 1bcf6c0..0a62b3d 100644
+--- a/ggml/src/ggml-metal/ggml-metal-device.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-device.cpp
+@@ -606,6 +606,30 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_dsv4_hc(ggml_met
+     return res;
+ }
+ 
++ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_hc_post_norm(ggml_metal_library_t lib) {
++    const char * base = "kernel_hc_post_norm_f32";
++
++    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, base);
++    if (!res.pipeline) {
++        res = ggml_metal_library_compile_pipeline(lib, base, base, nullptr);
++    }
++
++    return res;
++}
++
++ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_hc_pre_up(ggml_metal_library_t lib, int ni) {
++    char base[256];
++
++    snprintf(base, 256, "kernel_hc_pre_up_q5_K_ni%d", ni);
++
++    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, base);
++    if (!res.pipeline) {
++        res = ggml_metal_library_compile_pipeline(lib, base, base, nullptr);
++    }
++
++    return res;
++}
++
+ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_ssm_conv(
+         ggml_metal_library_t lib, const ggml_tensor * op, int32_t nc, bool use_silu) {
+     GGML_ASSERT(op->src[0]->type == GGML_TYPE_F32);
+diff --git a/ggml/src/ggml-metal/ggml-metal-device.h b/ggml/src/ggml-metal/ggml-metal-device.h
+index 05dfe41..2736ba0 100644
+--- a/ggml/src/ggml-metal/ggml-metal-device.h
++++ b/ggml/src/ggml-metal/ggml-metal-device.h
+@@ -129,6 +129,8 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_soft_max
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_lightning_indexer (ggml_metal_library_t lib, const struct ggml_tensor * op);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_top_k_mask        (ggml_metal_library_t lib, const struct ggml_tensor * op, bool fill, bool has_score, bool has_blocks, bool has_extra, bool vec);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_dsv4_hc           (ggml_metal_library_t lib, const struct ggml_tensor * op, bool gated);
++struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_hc_post_norm     (ggml_metal_library_t lib);
++struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_hc_pre_up        (ggml_metal_library_t lib, int ni);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_ssm_conv          (ggml_metal_library_t lib, const struct ggml_tensor * op, int32_t nc, bool use_silu);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_ssm_conv_batched  (ggml_metal_library_t lib, const struct ggml_tensor * op, int ssm_conv_bs, int32_t nc, bool use_silu);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_ssm_scan          (ggml_metal_library_t lib, const struct ggml_tensor * op, bool tail);
+diff --git a/ggml/src/ggml-metal/ggml-metal-fusion.cpp b/ggml/src/ggml-metal/ggml-metal-fusion.cpp
+index 14c8779..e5c0c3f 100644
+--- a/ggml/src/ggml-metal/ggml-metal-fusion.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-fusion.cpp
+@@ -8,6 +8,7 @@
+ 
+ #include <algorithm>
+ #include <cstddef>
++#include <cstdlib>
+ #include <cstring>
+ #include <set>
+ #include <string>
+@@ -425,6 +426,223 @@ static bool ggml_metal_fusion_check_hc_post_gate(
+     return true;
+ }
+ 
++
++// ---- qwen4exp hc mix -------------------------------------------------------
++
++#define GGML_METAL_HC_QK 256
++
++// number of graph nodes that read t (views count as readers), -1 if t is not in the graph
++static int ggml_metal_fusion_n_uses(const ggml_cgraph * gf, const ggml_tensor * t) {
++    if (gf->use_counts == nullptr || gf->visited_hash_set.size == 0) {
++        return -1;
++    }
++    const size_t pos = ggml_hash_find(&gf->visited_hash_set, t);
++    if (pos == GGML_HASHSET_FULL || !ggml_bitset_get(gf->visited_hash_set.used, pos)) {
++        return -1;
++    }
++    return gf->use_counts[pos];
++}
++
++// an elided node: computed, not a graph output, read only by `user` (directly)
++static bool ggml_metal_fusion_elidable(const ggml_cgraph * gf, const ggml_tensor * t, const ggml_tensor * user) {
++    if ((t->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 || (t->flags & GGML_TENSOR_FLAG_OUTPUT)) {
++        return false;
++    }
++    if (ggml_metal_fusion_n_uses(gf, t) != 1) {
++        return false;
++    }
++    for (int s = 0; s < GGML_MAX_SRC; ++s) {
++        if (user->src[s] == t) {
++            return true;
++        }
++    }
++    return false;
++}
++
++static bool ggml_metal_fusion_env_disabled(const char * name) {
++    const char * v = getenv(name);
++    return v != nullptr && atoi(v) != 0;
++}
++
++// contiguous rows of F32
++static bool ggml_metal_fusion_f32_rows(const ggml_tensor * t) {
++    return t->type == GGML_TYPE_F32 && t->nb[0] == sizeof(float);
++}
++
++// SIGMOID + SCALE + DSV4_HC_POST + RMS_NORM + MUL: the gated hc_post of the previous block, then the
++// grouped RMS norm of the 4 streams [n_embd, 4, nt] with the [n_embd, 4] gamma
++static bool ggml_metal_fusion_check_hc_post_norm(
++        const ggml_metal_fusion       * fusion,
++        const ggml_tensor * const     * nodes,
++        const ggml_cgraph             * gf,
++        const int                     * node_idxs,
++              int                       idx,
++              ggml_metal_fusion_mode    mode) {
++    GGML_UNUSED(fusion);
++    GGML_UNUSED(node_idxs);
++    GGML_UNUSED(idx);
++
++    static const bool disabled = ggml_metal_fusion_env_disabled("GGML_METAL_NO_FUSE_HC_POST_NORM");
++    if (disabled) {
++        return false;
++    }
++
++    const ggml_tensor * sig     = nodes[0];
++    const ggml_tensor * sscale  = nodes[1];
++    const ggml_tensor * hc_post = nodes[2];
++    const ggml_tensor * norm    = nodes[3];
++    const ggml_tensor * mul     = nodes[4];
++
++    if (ggml_get_unary_op(sig) != GGML_UNARY_OP_SIGMOID ||
++        sscale->src[0] != sig || ggml_get_op_params_f32(sscale, 1) != 0.0f ||
++        hc_post->src[2] != sscale || hc_post->src[3] != nullptr ||
++        norm->src[0] != hc_post || (mul->src[0] != norm && mul->src[1] != norm)) {
++        return false;
++    }
++
++    const ggml_tensor * p   = sig->src[0];
++    const ggml_tensor * b   = hc_post->src[0];
++    const ggml_tensor * res = hc_post->src[1];
++    const ggml_tensor * g   = mul->src[0] == norm ? mul->src[1] : mul->src[0];
++
++    const int64_t n_embd = res->ne[0];
++    const int64_t nt     = res->ne[2];
++
++    // one float4 per thread, one threadgroup per stream and token; decode / spec-decode verify only, a
++    // prompt batch keeps the existing kernels (it measured ~2% slower at pp1024)
++    if (n_embd % 4 != 0 || n_embd/4 > 1024 || res->ne[1] != 4 || res->ne[3] != 1 || nt > 8) {
++        return false;
++    }
++
++    if (p->type != GGML_TYPE_F32 || p->ne[0] != 4 || p->ne[1] != nt || p->ne[2] != 1 || p->ne[3] != 1 ||
++        sig->type != GGML_TYPE_F32 || sscale->type != GGML_TYPE_F32 ||
++        !ggml_metal_fusion_f32_rows(b) || b->ne[0] != n_embd || b->ne[1] != nt || b->ne[2] != 1 || b->ne[3] != 1 ||
++        !ggml_metal_fusion_f32_rows(res) || !ggml_metal_fusion_f32_rows(hc_post) || !ggml_are_same_shape(hc_post, res) ||
++        norm->type != GGML_TYPE_F32 || !ggml_metal_fusion_f32_rows(mul) || !ggml_are_same_shape(mul, res) ||
++        g->type != GGML_TYPE_F32 || !ggml_metal_fusion_f32_rows(g) || g->ne[0] != n_embd || g->ne[1] != 4 || g->ne[2] != 1 || g->ne[3] != 1) {
++        return false;
++    }
++
++    // float4 access: 16-byte strides
++    for (const ggml_tensor * t : { b, res, hc_post, mul, g }) {
++        for (int d = 1; d < GGML_MAX_DIMS; ++d) {
++            if (t->nb[d] % 16 != 0) {
++                return false;
++            }
++        }
++    }
++
++    if (!ggml_metal_fusion_elidable(gf, sig, sscale) || !ggml_metal_fusion_elidable(gf, sscale, hc_post) ||
++        !ggml_metal_fusion_elidable(gf, norm, mul)) {
++        return false;
++    }
++
++    if (mode == GGML_METAL_FUSION_FULL) {
++        if (!hc_post->data || !mul->data || ((uintptr_t) hc_post->data % 16) != 0 || ((uintptr_t) mul->data % 16) != 0 ||
++            ((uintptr_t) b->data % 16) != 0 || ((uintptr_t) res->data % 16) != 0 || ((uintptr_t) g->data % 16) != 0) {
++            return false;
++        }
++        // each threadgroup reads and writes its own (stream, token) row only, but b and p are shared
++        for (const ggml_tensor * o : { hc_post, mul }) {
++            for (const ggml_tensor * i : { p, b, g }) {
++                if (ggml_metal_fusion_overlap(o, i)) {
++                    return false;
++                }
++            }
++        }
++        if (ggml_metal_fusion_overlap(mul, hc_post) || ggml_metal_fusion_overlap(mul, res)) {
++            return false;
++        }
++    }
++
++    return true;
++}
++
++// SILU + MUL_MAT (q5_K, K = 256) + DSV4_HC_PRE (gated, 4 streams)
++static bool ggml_metal_fusion_check_hc_pre_up(
++        const ggml_metal_fusion       * fusion,
++        const ggml_tensor * const     * nodes,
++        const ggml_cgraph             * gf,
++        const int                     * node_idxs,
++              int                       idx,
++              ggml_metal_fusion_mode    mode) {
++    GGML_UNUSED(node_idxs);
++    GGML_UNUSED(idx);
++
++    static const bool disabled = ggml_metal_fusion_env_disabled("GGML_METAL_NO_FUSE_HC_PRE_UP");
++    if (disabled) {
++        return false;
++    }
++
++    const int n_ops = (int) fusion->ops.size();
++
++    const ggml_tensor * scale = n_ops == 4 ? nodes[0] : nullptr;
++    const ggml_tensor * silu  = nodes[n_ops - 3];
++    const ggml_tensor * mm    = nodes[n_ops - 2];
++    const ggml_tensor * pre   = nodes[n_ops - 1];
++
++    if (ggml_get_unary_op(silu) != GGML_UNARY_OP_SILU || mm->src[1] != silu || mm->src[2] || mm->src[3] ||
++        ggml_get_op_params_i32(pre, 1) == 0) {
++        return false;
++    }
++
++    const ggml_tensor * lo = silu->src[0];
++    const ggml_tensor * w  = mm->src[0];
++    const ggml_tensor * xn = pre->src[0];
++    const ggml_tensor * gr = pre->src[1];
++
++    const int64_t n_embd = xn->ne[0];
++    const int64_t nt     = xn->ne[2];
++
++    // several tokens re-read the weights per token; past 3 tokens the unfused mul_mv is faster
++    if (xn->ne[1] != 4 || xn->ne[3] != 1 || nt < 1 || nt > 3 || !ggml_metal_fusion_f32_rows(xn) ||
++        !ggml_metal_fusion_f32_rows(lo) || lo->ne[0] != GGML_METAL_HC_QK || lo->ne[1] != nt || lo->ne[2] != 1 || lo->ne[3] != 1 ||
++        silu->type != GGML_TYPE_F32 ||
++        w->type != GGML_TYPE_Q5_K || w->ne[0] != GGML_METAL_HC_QK || w->ne[1] != 4*n_embd || w->ne[2] != 1 || w->ne[3] != 1 ||
++        mm->type != GGML_TYPE_F32 || mm->ne[0] != 4*n_embd || mm->ne[1] != nt || !ggml_is_contiguous(mm) ||
++        !ggml_metal_fusion_f32_rows(pre) || pre->ne[0] != n_embd || pre->ne[1] != nt) {
++        return false;
++    }
++
++    // the gate is read through one reshape of the matmul output
++    if (gr != mm) {
++        if ((gr->op != GGML_OP_RESHAPE && gr->op != GGML_OP_VIEW) || gr->src[0] != mm || gr->view_offs != 0 ||
++            !ggml_is_contiguous(gr) || gr->ne[0] != n_embd || gr->ne[1] != 4 || gr->ne[2] != nt ||
++            ggml_metal_fusion_n_uses(gf, gr) != 1) {
++            return false;
++        }
++    }
++
++    if (!ggml_metal_fusion_elidable(gf, silu, mm) || !ggml_metal_fusion_elidable(gf, mm, gr)) {
++        return false;
++    }
++
++    // the fused SCALE: silu reads the head of its output, the rest is read by others (the hc inject)
++    const ggml_tensor * si = nullptr;
++    if (scale) {
++        si = scale->src[0];
++        if (lo->view_src != scale || lo->view_offs != 0 || lo->nb[1] != scale->nb[1] ||
++            ggml_get_op_params_f32(scale, 1) != 0.0f || scale->type != GGML_TYPE_F32 ||
++            !ggml_metal_fusion_f32_rows(scale) || scale->ne[1] != nt || scale->ne[2] != 1 || scale->ne[3] != 1 ||
++            !ggml_metal_fusion_f32_rows(si) || !ggml_are_same_shape(si, scale)) {
++            return false;
++        }
++    }
++
++    if (mode == GGML_METAL_FUSION_FULL) {
++        if (!pre->data || ggml_metal_fusion_overlap(pre, scale ? si : lo) || ggml_metal_fusion_overlap(pre, xn)) {
++            return false;
++        }
++        // threadgroup 0 writes the SCALE output while the others read its input
++        if (scale && (!scale->data || ggml_metal_fusion_overlap(scale, si) || ggml_metal_fusion_overlap(scale, xn) ||
++                      ggml_metal_fusion_overlap(scale, pre))) {
++            return false;
++        }
++    }
++
++    return true;
++}
++
+ #define GGML_METAL_TOPK_MOE_MAX_EXPERTS 1024
+ 
+ static const std::vector<ggml_op> ops_topk_moe = {
+@@ -953,6 +1171,10 @@ static const std::vector<ggml_op> ops_mul_mat_add = { GGML_OP_MUL_MAT, GGML_OP_A
+ static const std::vector<ggml_op> ops_hc_post_gate   = { GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST };
+ static const std::vector<ggml_op> ops_hc_post_gate_3 = {                GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST };
+ 
++static const std::vector<ggml_op> ops_hc_post_norm  = { GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST, GGML_OP_RMS_NORM, GGML_OP_MUL };
++static const std::vector<ggml_op> ops_hc_pre_up     = { GGML_OP_UNARY, GGML_OP_MUL_MAT, GGML_OP_DSV4_HC_PRE };
++static const std::vector<ggml_op> ops_hc_pre_up_scl = { GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_MUL_MAT, GGML_OP_DSV4_HC_PRE };
++
+ static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
+     { GGML_METAL_FUSION_NORM_MUL,     ops_norm_mul,         {}, false, ggml_metal_fusion_check_norm },
+     { GGML_METAL_FUSION_NORM_MUL_ADD, ops_norm_mul_add,     {}, false, ggml_metal_fusion_check_norm },
+@@ -1005,6 +1227,10 @@ static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
+ 
+     { GGML_METAL_FUSION_HC_POST_GATE, ops_hc_post_gate,   {}, true, ggml_metal_fusion_check_hc_post_gate },
+     { GGML_METAL_FUSION_HC_POST_GATE, ops_hc_post_gate_3, {}, true, ggml_metal_fusion_check_hc_post_gate },
++
++    { GGML_METAL_FUSION_HC_POST_NORM, ops_hc_post_norm,  {2}, true, ggml_metal_fusion_check_hc_post_norm },
++    { GGML_METAL_FUSION_HC_PRE_UP,    ops_hc_pre_up,     {},  true, ggml_metal_fusion_check_hc_pre_up },
++    { GGML_METAL_FUSION_HC_PRE_UP,    ops_hc_pre_up_scl, {0}, true, ggml_metal_fusion_check_hc_pre_up },
+ };
+ 
+ // ---- alloc deps -----------------------------------------------------------
+@@ -1050,6 +1276,41 @@ void ggml_metal_fusion_add_alloc_deps(
+         void * user_data,
+         void (*add_alloc_dep)(void *, ggml_tensor *, ggml_tensor *),
+         ggml_cgraph * gf) {
++    // the hc mix fusions skip the views in between, so they are matched on the non-empty nodes
++    {
++        std::vector<int> idxs;
++        idxs.reserve(gf->n_nodes);
++        for (int i = 0; i < gf->n_nodes; ++i) {
++            if (!ggml_op_is_empty(gf->nodes[i]->op)) {
++                idxs.push_back(i);
++            }
++        }
++        for (int k = 0; k < (int) idxs.size(); ++k) {
++            const ggml_op op = gf->nodes[idxs[k]]->op;
++            if (op != GGML_OP_UNARY && op != GGML_OP_SCALE) {
++                continue;
++            }
++            int n = 1;
++            const ggml_metal_fusion * fusion = ggml_metal_fusion_next(gf, idxs.data(), (int) idxs.size(), k, GGML_METAL_FUSION_STRUCTURAL, &n);
++            if (!fusion || (fusion->id != GGML_METAL_FUSION_HC_POST_NORM && fusion->id != GGML_METAL_FUSION_HC_PRE_UP)) {
++                continue;
++            }
++            ggml_tensor * last = gf->nodes[idxs[k + n - 1]];
++            std::set<ggml_tensor *> seen;
++            for (int j = 0; j < n; ++j) {
++                ggml_tensor * node = gf->nodes[idxs[k + j]];
++                for (int s = 0; s < GGML_MAX_SRC; ++s) {
++                    ggml_tensor * src = node->src[s];
++                    if (src && seen.insert(src).second) {
++                        add_alloc_dep(user_data, src, last);
++                    }
++                }
++                seen.insert(node);
++            }
++            k += n - 1;
++        }
++    }
++
+     for (int i = 0; i < gf->n_nodes; ++i) {
+         const ggml_metal_fusion * best = nullptr;
+         int best_raw = 0;
+diff --git a/ggml/src/ggml-metal/ggml-metal-fusion.h b/ggml/src/ggml-metal/ggml-metal-fusion.h
+index 98c0b1f..f109e81 100644
+--- a/ggml/src/ggml-metal/ggml-metal-fusion.h
++++ b/ggml/src/ggml-metal/ggml-metal-fusion.h
+@@ -44,6 +44,8 @@ typedef enum ggml_metal_fusion_id {
+     GGML_METAL_FUSION_SSM_CONV_SILU, // SSM_CONV + UNARY (silu)
+     GGML_METAL_FUSION_MUL_MAT_ADD,  // MUL_MAT + ADD (residual added in the few-row MMA store)
+     GGML_METAL_FUSION_HC_POST_GATE, // [SCALE +] SIGMOID + SCALE + DSV4_HC_POST (folds the gate into hc_post)
++    GGML_METAL_FUSION_HC_POST_NORM, // SIGMOID + SCALE + DSV4_HC_POST + RMS_NORM + MUL (qwen4exp hc_post + grouped norm)
++    GGML_METAL_FUSION_HC_PRE_UP,    // [SCALE +] SILU + MUL_MAT (q5_K, K = 256) + DSV4_HC_PRE (gated) (qwen4exp hc mix)
+ } ggml_metal_fusion_id;
+ 
+ struct ggml_metal_fusion; // defined in ggml-metal-fusion.cpp
+diff --git a/ggml/src/ggml-metal/ggml-metal-impl.h b/ggml/src/ggml-metal/ggml-metal-impl.h
+index c60b03d..1981410 100644
+--- a/ggml/src/ggml-metal/ggml-metal-impl.h
++++ b/ggml/src/ggml-metal/ggml-metal-impl.h
+@@ -142,6 +142,7 @@
+ #define FC_MUL_MV_MMA                  2300
+ #define FC_TOP_K_MASK                  2400
+ #define FC_GROUP_NORM                  2500
++#define FC_HC_FUSE                     2600
+ 
+ // op-specific constants
+ #define OP_FLASH_ATTN_EXT_NQPSG 8
+@@ -1440,6 +1441,39 @@ typedef struct {
+     float    gate_scale_out;
+ } ggml_metal_kargs_dsv4_hc_post;
+ 
++// qwen4exp hc stage, fused: gated hc_post + grouped RMS_NORM + MUL
++typedef struct {
++    int32_t  n_embd;     // width of one stream
++    int32_t  nt;         // tokens
++    uint64_t nb_x1;      // residual: stream stride
++    uint64_t nb_x2;      //           token stride
++    uint64_t nb_b1;      // block_out token stride
++    uint64_t nb_p0;      // post weights
++    uint64_t nb_p1;
++    uint64_t nb_g1;      // gamma stream stride
++    uint64_t nb_y1;      // hc_post output
++    uint64_t nb_y2;
++    uint64_t nb_n1;      // normed output (MUL)
++    uint64_t nb_n2;
++    float    eps;
++    float    post_scale; // SCALE after the sigmoid of the post weights
++} ggml_metal_kargs_hc_post_norm;
++
++// qwen4exp hc stage, fused: [SCALE +] SILU + Q5_K matvec K=256 (w_up) + DSV4_HC_PRE (gated)
++typedef struct {
++    int32_t  n_embd;
++    int32_t  nt;
++    int32_t  lo_rows;    // rows of the fused SCALE output (0: no SCALE fused)
++    float    lo_scale;   // the fused SCALE (1.0f: none)
++    uint64_t nb_lo1;     // pre-silu low-rank input token stride (the SCALE input when fused)
++    uint64_t nb_dlo1;    // fused SCALE output token stride
++    uint64_t nb_w1;      // weight row stride (one Q5_K block)
++    uint64_t nb_n1;      // normed input [n_embd, 4, nt]
++    uint64_t nb_n2;
++    uint64_t nb_d1;      // output token stride
++    float    scale;
++} ggml_metal_kargs_hc_pre_up;
++
+ typedef struct {
+     int32_t  ne00;
+     int32_t  ne01;
+diff --git a/ggml/src/ggml-metal/ggml-metal-ops.cpp b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+index 08480fe..a6c996b 100644
+--- a/ggml/src/ggml-metal/ggml-metal-ops.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+@@ -837,6 +837,25 @@ int ggml_metal_op_unary(ggml_metal_op_t ctx, int idx) {
+         if (fusion && ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_HC_POST_GATE) {
+             return ggml_metal_op_dsv4_hc_post_gate(ctx, idx);
+         }
++        if (fusion && ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_HC_POST_NORM) {
++            return ggml_metal_op_hc_post_norm(ctx, idx);
++        }
++    }
++
++    // the qwen4exp hc_pre fusion anchors at the silu of the low-rank activations
++    if (op->op == GGML_OP_UNARY && ctx->use_fusion() && ggml_get_unary_op(op) == GGML_UNARY_OP_SILU) {
++        const int n_fuse = ggml_metal_op_hc_pre_up(ctx, idx);
++        if (n_fuse > 1) {
++            return n_fuse;
++        }
++    }
++
++    // the qwen4exp hc_pre fusion may anchor at the SCALE of the low-rank activations
++    if (op->op == GGML_OP_SCALE && ctx->use_fusion()) {
++        const int n_fuse = ggml_metal_op_hc_pre_up(ctx, idx);
++        if (n_fuse > 1) {
++            return n_fuse;
++        }
+     }
+ 
+     // the qwen4exp hc_post gate chain anchors at its input SCALE (or at the sigmoid above)
+@@ -1739,6 +1758,142 @@ int ggml_metal_op_dsv4_hc(ggml_metal_op_t ctx, int idx) {
+     return 1;
+ }
+ 
++static int ggml_metal_hc_env(const char * name, int def) {
++    const char * v = getenv(name);
++    return v ? atoi(v) : def;
++}
++
++// SIGMOID + SCALE + DSV4_HC_POST + RMS_NORM + MUL, see kernel_hc_post_norm_f32
++int ggml_metal_op_hc_post_norm(ggml_metal_op_t ctx, int idx) {
++    int n_fuse = 1;
++    const ggml_metal_fusion * fusion = ctx->can_fuse(idx, GGML_METAL_FUSION_FULL, &n_fuse);
++    if (!fusion || ggml_metal_fusion_get_id(fusion) != GGML_METAL_FUSION_HC_POST_NORM) {
++        return 1;
++    }
++
++    ggml_metal_encoder_t enc = ctx->enc;
++
++    const ggml_tensor * sscale  = ctx->node(idx + 1);
++    const ggml_tensor * hc_post = ctx->node(idx + 2);
++    const ggml_tensor * norm    = ctx->node(idx + 3);
++    const ggml_tensor * mul     = ctx->node(idx + 4);
++
++    const ggml_tensor * x = hc_post->src[1];
++    const ggml_tensor * b = hc_post->src[0];
++    const ggml_tensor * p = ctx->node(idx)->src[0];
++    const ggml_tensor * g = mul->src[0] == norm ? mul->src[1] : mul->src[0];
++
++    ggml_metal_kargs_hc_post_norm args = {
++        /*.n_embd     =*/ (int32_t) x->ne[0],
++        /*.nt         =*/ (int32_t) x->ne[2],
++        /*.nb_x1      =*/ x->nb[1],
++        /*.nb_x2      =*/ x->nb[2],
++        /*.nb_b1      =*/ b->nb[1],
++        /*.nb_p0      =*/ p->nb[0],
++        /*.nb_p1      =*/ p->nb[1],
++        /*.nb_g1      =*/ g->nb[1],
++        /*.nb_y1      =*/ hc_post->nb[1],
++        /*.nb_y2      =*/ hc_post->nb[2],
++        /*.nb_n1      =*/ mul->nb[1],
++        /*.nb_n2      =*/ mul->nb[2],
++        /*.eps        =*/ ggml_get_op_params_f32(norm, 0),
++        /*.post_scale =*/ ggml_get_op_params_f32(sscale, 0),
++    };
++
++    auto pipeline = ggml_metal_library_get_pipeline_hc_post_norm(ctx->lib);
++
++    const int nth = GGML_PAD(args.n_embd/4, 32);
++
++    ggml_metal_encoder_set_pipeline(enc, pipeline);
++    ggml_metal_encoder_set_bytes (enc, &args, sizeof(args), 0);
++    ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(x),       1);
++    ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(b),       2);
++    ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(p),       3);
++    ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(g),       4);
++    ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(hc_post), 5);
++    ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(mul),     6);
++    ggml_metal_encoder_set_threadgroup_memory_size(enc, 32*sizeof(float), 0);
++
++    ggml_metal_encoder_dispatch_threadgroups(enc, 4, args.nt, 1, nth, 1, 1);
++
++    ctx->count_fusions(fusion);
++
++    if (ggml_metal_fusion_info_debug(ctx->finfo) > 1) {
++        GGML_LOG_DEBUG("%s: fuse: UNARY+SCALE+DSV4_HC_POST+RMS_NORM+MUL\n", __func__);
++    }
++
++    return n_fuse;
++}
++
++// [SCALE +] SILU + MUL_MAT (q5_K, K = 256) + DSV4_HC_PRE (gated), see kernel_hc_pre_up_q5_K
++int ggml_metal_op_hc_pre_up(ggml_metal_op_t ctx, int idx) {
++    int n_fuse = 1;
++    const ggml_metal_fusion * fusion = ctx->can_fuse(idx, GGML_METAL_FUSION_FULL, &n_fuse);
++    if (!fusion || ggml_metal_fusion_get_id(fusion) != GGML_METAL_FUSION_HC_PRE_UP) {
++        return 1;
++    }
++
++    ggml_metal_encoder_t enc = ctx->enc;
++
++    const bool has_scale = n_fuse == 4;
++
++    const ggml_tensor * scale = has_scale ? ctx->node(idx) : nullptr;
++    const ggml_tensor * silu  = ctx->node(idx + n_fuse - 3);
++    const ggml_tensor * mm    = ctx->node(idx + n_fuse - 2);
++    const ggml_tensor * pre   = ctx->node(idx + n_fuse - 1);
++
++    // with the SCALE fused, read its input and apply the scale in the kernel
++    const ggml_tensor * lo = has_scale ? scale->src[0] : silu->src[0];
++    const ggml_tensor * w  = mm->src[0];
++    const ggml_tensor * xn = pre->src[0];
++
++    ggml_metal_kargs_hc_pre_up args = {
++        /*.n_embd   =*/ (int32_t) xn->ne[0],
++        /*.nt       =*/ (int32_t) xn->ne[2],
++        /*.lo_rows  =*/ has_scale ? (int32_t) scale->ne[0] : 0,
++        /*.lo_scale =*/ has_scale ? ggml_get_op_params_f32(scale, 0) : 1.0f,
++        /*.nb_lo1   =*/ lo->nb[1],
++        /*.nb_dlo1  =*/ has_scale ? scale->nb[1] : 0,
++        /*.nb_w1  =*/ w->nb[1],
++        /*.nb_n1  =*/ xn->nb[1],
++        /*.nb_n2  =*/ xn->nb[2],
++        /*.nb_d1  =*/ pre->nb[1],
++        /*.scale  =*/ ggml_get_op_params_f32(pre, 0),
++    };
++
++    // one output element per simdgroup for a single token, several when the weights are reused across tokens
++    static const int ni1 = ggml_metal_hc_env("GGML_METAL_HC_PRE_NI",    1);
++    static const int nin = ggml_metal_hc_env("GGML_METAL_HC_PRE_NI_MT", 2);
++    static const int nsg = ggml_metal_hc_env("GGML_METAL_HC_PRE_NSG",   4);
++
++    const int ni = args.nt == 1 ? ni1 : nin;
++
++    auto pipeline = ggml_metal_library_get_pipeline_hc_pre_up(ctx->lib, ni);
++
++    const int ntg = (args.n_embd + nsg*ni - 1)/(nsg*ni);
++
++    const size_t smem = GGML_PAD((size_t) args.nt*256*sizeof(float), 16);
++
++    ggml_metal_encoder_set_pipeline(enc, pipeline);
++    ggml_metal_encoder_set_bytes (enc, &args, sizeof(args), 0);
++    ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(lo),  1);
++    ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(w),   2);
++    ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(xn),  3);
++    ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(pre), 4);
++    ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(has_scale ? scale : pre), 5);
++    ggml_metal_encoder_set_threadgroup_memory_size(enc, smem, 0);
++
++    ggml_metal_encoder_dispatch_threadgroups(enc, ntg, 1, 1, nsg*32, 1, 1);
++
++    ctx->count_fusions(fusion);
++
++    if (ggml_metal_fusion_info_debug(ctx->finfo) > 1) {
++        GGML_LOG_DEBUG("%s: fuse: %sUNARY+MUL_MAT+DSV4_HC_PRE\n", __func__, has_scale ? "SCALE+" : "");
++    }
++
++    return n_fuse;
++}
++
+ int ggml_metal_op_dsv4_hc_post_gate(ggml_metal_op_t ctx, int idx) {
+     int n_fuse = 1;
+     const ggml_metal_fusion * fusion = ctx->can_fuse(idx, GGML_METAL_FUSION_FULL, &n_fuse);
+diff --git a/ggml/src/ggml-metal/ggml-metal-ops.h b/ggml/src/ggml-metal/ggml-metal-ops.h
+index 615cb56..26720d0 100644
+--- a/ggml/src/ggml-metal/ggml-metal-ops.h
++++ b/ggml/src/ggml-metal/ggml-metal-ops.h
+@@ -71,6 +71,8 @@ int ggml_metal_op_lightning_indexer (ggml_metal_op_t ctx, int idx);
+ int ggml_metal_op_top_k_mask        (ggml_metal_op_t ctx, int idx);
+ int ggml_metal_op_dsv4_hc           (ggml_metal_op_t ctx, int idx);
+ int ggml_metal_op_dsv4_hc_post_gate (ggml_metal_op_t ctx, int idx);
++int ggml_metal_op_hc_post_norm     (ggml_metal_op_t ctx, int idx);
++int ggml_metal_op_hc_pre_up        (ggml_metal_op_t ctx, int idx);
+ int ggml_metal_op_soft_max          (ggml_metal_op_t ctx, int idx);
+ int ggml_metal_op_ssm_conv          (ggml_metal_op_t ctx, int idx);
+ int ggml_metal_op_ssm_scan          (ggml_metal_op_t ctx, int idx);
+diff --git a/ggml/src/ggml-metal/kernels/mul_mv.metal b/ggml/src/ggml-metal/kernels/mul_mv.metal
+index 700e775..1bef4a2 100644
+--- a/ggml/src/ggml-metal/kernels/mul_mv.metal
++++ b/ggml/src/ggml-metal/kernels/mul_mv.metal
+@@ -3693,3 +3693,332 @@ template [[host_name("kernel_mul_mv_id_iq2_s_f32")]]   kernel kernel_mul_mv_id_t
+ template [[host_name("kernel_mul_mv_id_iq4_nl_f32")]]  kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_iq4_nl_f32_impl <N_R0_IQ4_NL>>>;
+ template [[host_name("kernel_mul_mv_id_iq4_xs_f32")]]  kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_iq4_xs_f32_impl <N_R0_ID_IQ4_XS>>>;
+ template [[host_name("kernel_mul_mv_id_tq2_0_f32")]]   kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_tq2_0_f32_impl  <N_R0_TQ2_0>>>;
++
++// ---- qwen4exp hyper-connection stage -------------------------------------------------------------
++//
++// both kernels use the q5_K thread layout of kernel_mul_mv_q5_K_f32: 8 consecutive lanes share one
++// 256-value block, lane (iq, ir) = ((lane%8)/4, lane%4) owns the 32 values at
++//   64*iq + 8*ir + {0..7, 32..39, 128..135, 160..167}
++// yl/yh hold the activations of those 32 values and sumy their four partial sums
++
++// partial dot of one q5_K block with the 32 activations of lane (iq, ir)
++static inline float hc_q5_K_dot(
++        device const block_q5_K * xb,
++        short iq,
++        short ir,
++        thread const float * yl,
++        thread const float * yh,
++        float4 sumy) {
++    constexpr uint16_t kmask1 = 0x3f3f;
++    constexpr uint16_t kmask2 = 0x0f0f;
++    constexpr uint16_t kmask3 = 0xc0c0;
++
++    const short l0 = 8*ir;
++
++    const uint8_t hm1 = 1u << (2*iq);
++    const uint8_t hm2 = hm1 << 1;
++    const uint8_t hm3 = hm1 << 4;
++    const uint8_t hm4 = hm2 << 4;
++
++    device const uint8_t  * q1 = xb->qs + 32*iq + l0;
++    device const uint8_t  * q2 = q1 + 64;
++    device const uint8_t  * qh = xb->qh + l0;
++    device const uint16_t * a  = (device const uint16_t *) xb->scales + iq;
++
++    uint16_t sc16[4];
++    thread const uint8_t * sc8 = (thread const uint8_t *) sc16;
++
++    sc16[0] = a[0] & kmask1;
++    sc16[1] = a[2] & kmask1;
++    sc16[2] = ((a[4] >> 0) & kmask2) | ((a[0] & kmask3) >> 2);
++    sc16[3] = ((a[4] >> 4) & kmask2) | ((a[2] & kmask3) >> 2);
++
++    float4 acc1 = {0.f};
++    float4 acc2 = {0.f};
++    FOR_UNROLL (short l = 0; l < 8; ++l) {
++        const uint8_t h = qh[l];
++        acc1[0] += yl[l+0] * (q1[l] & 0x0F);
++        acc1[1] += yl[l+8] * (q1[l] & 0xF0);
++        acc1[2] += yh[l+0] * (q2[l] & 0x0F);
++        acc1[3] += yh[l+8] * (q2[l] & 0xF0);
++        acc2[0] += h & hm1 ? yl[l+0] : 0.f;
++        acc2[1] += h & hm2 ? yl[l+8] : 0.f;
++        acc2[2] += h & hm3 ? yh[l+0] : 0.f;
++        acc2[3] += h & hm4 ? yh[l+8] : 0.f;
++    }
++
++    const float d    = xb->d;
++    const float dmin = xb->dmin;
++
++    return d * (sc8[0] * (acc1[0]      + 16.f*acc2[0]) +
++                sc8[1] * (acc1[1]/16.f + 16.f*acc2[1]) +
++                sc8[4] * (acc1[2]      + 16.f*acc2[2]) +
++                sc8[5] * (acc1[3]/16.f + 16.f*acc2[3])) -
++        dmin * (sumy[0] * sc8[2] + sumy[1] * sc8[3] + sumy[2] * sc8[6] + sumy[3] * sc8[7]);
++}
++
++// [SIGMOID + SCALE +] DSV4_HC_POST + grouped RMS_NORM + MUL (4 streams)
++//
++//   y  = x + post_scale*sigmoid(p[s])*b        (hc_post, written to dst_y)
++//   xn = y * rsqrt(mean(y^2) + eps) * g[s]     (written to dst_n)
++//
++// one threadgroup per (stream, token), one float4 per thread
++kernel void kernel_hc_post_norm_f32(
++        constant ggml_metal_kargs_hc_post_norm & args,
++        device const char * src_x,
++        device const char * src_b,
++        device const char * src_p,
++        device const char * src_g,
++        device       char * dst_y,
++        device       char * dst_n,
++        threadgroup  char * shmem [[threadgroup(0)]],
++        uint3   tgpig[[threadgroup_position_in_grid]],
++        ushort  tiitg[[thread_index_in_threadgroup]],
++        ushort  tiisg[[thread_index_in_simdgroup]],
++        ushort  sgitg[[simdgroup_index_in_threadgroup]],
++        ushort3 ntg  [[threads_per_threadgroup]]) {
++    const int s = tgpig.x;
++    const int t = tgpig.y;
++
++    threadgroup float * sh = (threadgroup float *) shmem;
++
++    const bool active = tiitg < args.n_embd/4;
++
++    const float pv = *(device const float *) (src_p + s*args.nb_p0 + t*args.nb_p1);
++    const float w  = args.post_scale/(1.0f + exp(-pv));
++
++    float4 y = 0.0f;
++    if (active) {
++        y = ((device const float4 *) (src_x + s*args.nb_x1 + t*args.nb_x2))[tiitg] +
++          w*((device const float4 *) (src_b + t*args.nb_b1))[tiitg];
++        ((device float4 *) (dst_y + s*args.nb_y1 + t*args.nb_y2))[tiitg] = y;
++    }
++
++    float ss = simd_sum(dot(y, y));
++    if (tiisg == 0) {
++        sh[sgitg] = ss;
++    }
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++
++    ss = 0.0f;
++    for (short i = 0; i < ntg.x/32; ++i) {
++        ss += sh[i];
++    }
++
++    if (active) {
++        const float rs = rsqrt(ss/args.n_embd + args.eps);
++        ((device float4 *) (dst_n + s*args.nb_n1 + t*args.nb_n2))[tiitg] =
++            (y*rs)*((device const float4 *) (src_g + s*args.nb_g1))[tiitg];
++    }
++}
++
++// the bytes of one q5_K block that lane (iq, ir) needs, loaded with a few wide loads
++struct hc_q5_K_piece {
++    uint2  q1;   // qs[32*iq + 8*ir + 0..7]
++    uint2  q2;   // qs[32*iq + 8*ir + 64..71]
++    uint2  qh;   // qh[8*ir + 0..7]
++    ushort a0;   // scales (as u16) [iq], [iq + 2], [iq + 4]
++    ushort a2;
++    ushort a4;
++    half2  dm;
++};
++
++static inline hc_q5_K_piece hc_q5_K_load(device const block_q5_K * xb, short iq, short ir) {
++    hc_q5_K_piece p;
++    device const uint8_t * q1 = xb->qs + 32*iq + 8*ir;
++    p.q1 = *(device const uint2 *) (q1);
++    p.q2 = *(device const uint2 *) (q1 + 64);
++    p.qh = *(device const uint2 *) (xb->qh + 8*ir);
++    device const ushort * a = (device const ushort *) xb->scales + iq;
++    p.a0 = a[0];
++    p.a2 = a[2];
++    p.a4 = a[4];
++    p.dm = *(device const half2 *) &xb->d;
++    return p;
++}
++
++static inline float hc_q5_K_dot_p(
++        thread const hc_q5_K_piece & p,
++        short iq,
++        thread const float * yl,
++        thread const float * yh,
++        float4 sumy) {
++    constexpr uint16_t kmask1 = 0x3f3f;
++    constexpr uint16_t kmask2 = 0x0f0f;
++    constexpr uint16_t kmask3 = 0xc0c0;
++
++    const uint8_t hm1 = 1u << (2*iq);
++    const uint8_t hm2 = hm1 << 1;
++    const uint8_t hm3 = hm1 << 4;
++    const uint8_t hm4 = hm2 << 4;
++
++    uint16_t sc16[4];
++    thread const uint8_t * sc8 = (thread const uint8_t *) sc16;
++
++    sc16[0] = p.a0 & kmask1;
++    sc16[1] = p.a2 & kmask1;
++    sc16[2] = ((p.a4 >> 0) & kmask2) | ((p.a0 & kmask3) >> 2);
++    sc16[3] = ((p.a4 >> 4) & kmask2) | ((p.a2 & kmask3) >> 2);
++
++    thread const uint8_t * q1 = (thread const uint8_t *) &p.q1;
++    thread const uint8_t * q2 = (thread const uint8_t *) &p.q2;
++    thread const uint8_t * qh = (thread const uint8_t *) &p.qh;
++
++    float4 acc1 = {0.f};
++    float4 acc2 = {0.f};
++    FOR_UNROLL (short l = 0; l < 8; ++l) {
++        const uint8_t h = qh[l];
++        acc1[0] += yl[l+0] * (q1[l] & 0x0F);
++        acc1[1] += yl[l+8] * (q1[l] & 0xF0);
++        acc1[2] += yh[l+0] * (q2[l] & 0x0F);
++        acc1[3] += yh[l+8] * (q2[l] & 0xF0);
++        acc2[0] += h & hm1 ? yl[l+0] : 0.f;
++        acc2[1] += h & hm2 ? yl[l+8] : 0.f;
++        acc2[2] += h & hm3 ? yh[l+0] : 0.f;
++        acc2[3] += h & hm4 ? yh[l+8] : 0.f;
++    }
++
++    const float d    = p.dm[0];
++    const float dmin = p.dm[1];
++
++    return d * (sc8[0] * (acc1[0]      + 16.f*acc2[0]) +
++                sc8[1] * (acc1[1]/16.f + 16.f*acc2[1]) +
++                sc8[4] * (acc1[2]      + 16.f*acc2[2]) +
++                sc8[5] * (acc1[3]/16.f + 16.f*acc2[3])) -
++        dmin * (sumy[0] * sc8[2] + sumy[1] * sc8[3] + sumy[2] * sc8[6] + sumy[3] * sc8[7]);
++}
++
++static inline void hc_load_y(threadgroup const float * y, short j0, thread float * yl, thread float * yh, thread float4 & sumy) {
++    y += j0;
++    sumy = 0.0f;
++    FOR_UNROLL (short l = 0; l < 8; ++l) {
++        yl[l+0] = y[l+  0]; sumy[0] += yl[l+0];
++        yl[l+8] = y[l+ 32]; sumy[1] += yl[l+8];
++        yh[l+0] = y[l+128]; sumy[2] += yh[l+0];
++        yh[l+8] = y[l+160]; sumy[3] += yh[l+8];
++    }
++}
++
++// [SCALE +] SILU + q5_K matvec with K = 256 (each weight row is one block) + gated DSV4_HC_PRE
++//
++//   gate     = W silu(lo_scale*lo)              [4*n_embd]
++//   dst[i]   = scale * sum_s xn[s][i] * sigmoid(gate[s*n_embd + i])
++//
++// the 8-lane group q of a simdgroup computes the gate row q*n_embd + i, so one simdgroup owns the four
++// rows of an output element i and reduces them with shuffles: the gate never leaves the registers.
++// each simdgroup walks NI consecutive i, so the four groups stream four contiguous weight ranges.
++template<short NI>
++kernel void kernel_hc_pre_up_q5_K(
++        constant ggml_metal_kargs_hc_pre_up & args,
++        device const char * src_lo,
++        device const char * src_w,
++        device const char * src_n,
++        device       char * dst,
++        device       char * dst_lo,
++        threadgroup  char * shmem [[threadgroup(0)]],
++        uint3   tgpig[[threadgroup_position_in_grid]],
++        ushort  tiitg[[thread_index_in_threadgroup]],
++        ushort  tiisg[[thread_index_in_simdgroup]],
++        ushort  sgitg[[simdgroup_index_in_threadgroup]],
++        ushort3 ntg  [[threads_per_threadgroup]]) {
++    const short NSG = ntg.x/32;
++
++    const short q   = tiisg/8;              // stream of this 8-lane group
++    const short iq  = (tiisg%8)/4;
++    const short ir  = tiisg%4;
++    const short j0  = 64*iq + 8*ir;
++
++    threadgroup float * sh_y = (threadgroup float *) shmem; // [nt][QK_K] silu(lo)
++
++    const int i0 = (tgpig.x*NSG + sgitg)*NI;
++
++    // single token: issue the weight and xn loads first, they do not depend on lo
++    hc_q5_K_piece wp[NI];
++    float xv[NI];
++    if (args.nt == 1) {
++        FOR_UNROLL (short ii = 0; ii < NI; ++ii) {
++            const int i = min(i0 + ii, args.n_embd - 1);
++            wp[ii] = hc_q5_K_load((device const block_q5_K *) (src_w + (q*args.n_embd + i)*args.nb_w1), iq, ir);
++            xv[ii] = *((device const float *) (src_n + q*args.nb_n1) + i);
++        }
++    }
++
++    for (int k = tiitg; k < args.nt*QK_K; k += ntg.x) {
++        const int t = k/QK_K;
++        const float v = args.lo_scale * *((device const float *) (src_lo + t*args.nb_lo1) + k%QK_K);
++        sh_y[k] = v/(1.0f + exp(-v));
++    }
++
++    // the fused input SCALE is a graph tensor too (its tail feeds the next hc_post)
++    if (args.lo_rows > 0 && tgpig.x == 0) {
++        for (int k = tiitg; k < args.nt*args.lo_rows; k += ntg.x) {
++            const int t = k/args.lo_rows;
++            const int j = k%args.lo_rows;
++            *((device float *) (dst_lo + t*args.nb_dlo1) + j) = args.lo_scale * *((device const float *) (src_lo + t*args.nb_lo1) + j);
++        }
++    }
++
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++
++    float yl[16], yh[16];
++    float4 sumy;
++
++    if (args.nt == 1) {
++        hc_load_y(sh_y, j0, yl, yh, sumy);
++    }
++
++    if (args.nt == 1) {
++        FOR_UNROLL (short ii = 0; ii < NI; ++ii) {
++            float gv = hc_q5_K_dot_p(wp[ii], iq, yl, yh, sumy);
++            gv += simd_shuffle_xor(gv, 1);
++            gv += simd_shuffle_xor(gv, 2);
++            gv += simd_shuffle_xor(gv, 4);
++
++            float v = xv[ii]/(1.0f + exp(-gv));
++            v += simd_shuffle_xor(v, 8);
++            v += simd_shuffle_xor(v, 16);
++
++            if (tiisg == 0 && i0 + ii < args.n_embd) {
++                *((device float *) dst + i0 + ii) = args.scale*v;
++            }
++        }
++        return;
++    }
++
++    // several tokens: token-outer, so the activations of a token are loaded once and the NI weight blocks
++    // of this simdgroup come from the cache after the first token
++    for (int t = 0; t < args.nt; ++t) {
++        hc_load_y(sh_y + t*QK_K, j0, yl, yh, sumy);
++
++        FOR_UNROLL (short ii = 0; ii < NI; ++ii) {
++            const int i = i0 + ii;
++            if (i >= args.n_embd) {
++                break;
++            }
++
++            device const block_q5_K * xb = (device const block_q5_K *) (src_w + (q*args.n_embd + i)*args.nb_w1);
++
++            float gv = hc_q5_K_dot(xb, iq, ir, yl, yh, sumy);
++            gv += simd_shuffle_xor(gv, 1);
++            gv += simd_shuffle_xor(gv, 2);
++            gv += simd_shuffle_xor(gv, 4);
++
++            const float xv = *((device const float *) (src_n + q*args.nb_n1 + t*args.nb_n2) + i);
++
++            float v = xv/(1.0f + exp(-gv));
++            v += simd_shuffle_xor(v, 8);
++            v += simd_shuffle_xor(v, 16);
++
++            if (tiisg == 0) {
++                *((device float *) (dst + t*args.nb_d1) + i) = args.scale*v;
++            }
++        }
++    }
++}
++
++typedef decltype(kernel_hc_pre_up_q5_K<4>) kernel_hc_pre_up_q5_K_t;
++
++template [[host_name("kernel_hc_pre_up_q5_K_ni1")]] kernel kernel_hc_pre_up_q5_K_t kernel_hc_pre_up_q5_K<1>;
++template [[host_name("kernel_hc_pre_up_q5_K_ni2")]] kernel kernel_hc_pre_up_q5_K_t kernel_hc_pre_up_q5_K<2>;
++template [[host_name("kernel_hc_pre_up_q5_K_ni4")]] kernel kernel_hc_pre_up_q5_K_t kernel_hc_pre_up_q5_K<4>;
++template [[host_name("kernel_hc_pre_up_q5_K_ni8")]] kernel kernel_hc_pre_up_q5_K_t kernel_hc_pre_up_q5_K<8>;
+diff --git a/tests/test-backend-ops/fusion.cpp b/tests/test-backend-ops/fusion.cpp
+index 791d68b..b073d4c 100644
+--- a/tests/test-backend-ops/fusion.cpp
++++ b/tests/test-backend-ops/fusion.cpp
+@@ -1663,6 +1663,110 @@ struct test_dsv4_hc_chain : public test_case {
+     }
+ };
+ 
++// qwen4exp hc stage (src/models/qwen4exp.cpp build_hc_mix / build_hc_combine): grouped RMS_NORM + MUL,
++// merged down+inject q5_K matvec, SCALE, SILU, q5_K up matvec, gated DSV4_HC_PRE, and the gated
++// DSV4_HC_POST of the previous block. the Metal backend fuses the hc_post + norm and the SCALE + SILU +
++// up matvec + DSV4_HC_PRE tails (n_tokens <= 8 / <= 3); the second mix
++// of each layer and the final one start with the hc_post of the previous block
++struct test_qwen4exp_hc : public test_case {
++    const int64_t n_embd;
++    const int64_t n_tokens;
++
++    std::vector<ggml_tensor *> verify;
++
++    std::string op_desc(ggml_tensor * t) override {
++        GGML_UNUSED(t);
++        return "QWEN4EXP_HC";
++    }
++
++    std::string vars() override {
++        return VARS_TO_STR2(n_embd, n_tokens);
++    }
++
++    bool run_whole_graph() override { return true; }
++
++    std::vector<ggml_tensor *> fusion_test_nodes() override { return verify; }
++
++    double max_nmse_err() override {
++        // the CPU quantizes the q5_K matvec activations to q8_K
++        return getenv("HC_TEST_TOL") ? atof(getenv("HC_TEST_TOL")) : 5e-4;
++    }
++
++    test_qwen4exp_hc(int64_t n_embd = 2048, int64_t n_tokens = 1) : n_embd(n_embd), n_tokens(n_tokens) {}
++
++    ggml_tensor * build_graph(ggml_context * ctx) override {
++        constexpr int64_t hc = 4;
++        constexpr int64_t lr = 256;
++
++        verify.clear();
++
++        ggml_tensor * embd = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, n_tokens);
++        ggml_set_name(embd, "embd");
++
++        ggml_tensor * res_hc = ggml_repeat_4d(ctx, ggml_reshape_3d(ctx, embd, n_embd, 1, n_tokens), n_embd, hc, n_tokens, 1);
++
++        auto mix = [&](ggml_tensor * x, ggml_tensor ** inject) {
++            ggml_tensor * w_norm = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, hc);
++            ggml_set_name(w_norm, "w_norm");
++            ggml_tensor * w_di   = ggml_new_tensor_2d(ctx, GGML_TYPE_Q5_K, hc*n_embd, lr + hc);
++            ggml_tensor * w_up   = ggml_new_tensor_2d(ctx, GGML_TYPE_Q5_K, lr, hc*n_embd);
++
++            ggml_tensor * xn = ggml_mul(ctx, ggml_rms_norm(ctx, x, 1e-6f), w_norm);
++            xn = ggml_reshape_2d(ctx, xn, hc*n_embd, n_tokens);
++
++            ggml_tensor * lo_inject = ggml_scale(ctx, ggml_mul_mat(ctx, w_di, xn), 1.0f/hc);
++            ggml_tensor * lo = ggml_view_2d(ctx, lo_inject, lr, n_tokens, lo_inject->nb[1], 0);
++            *inject = ggml_view_2d(ctx, lo_inject, hc, n_tokens, lo_inject->nb[1], ggml_row_size(lo_inject->type, lr));
++
++            ggml_tensor * gate = ggml_mul_mat(ctx, w_up, ggml_silu(ctx, lo));
++            ggml_tensor * mixed = ggml_dsv4_hc_pre_gated(ctx,
++                    ggml_reshape_3d(ctx, xn,   n_embd, hc, n_tokens),
++                    ggml_reshape_3d(ctx, gate, n_embd, hc, n_tokens), 1.0f/hc);
++            return std::make_pair(mixed, lo_inject);
++        };
++
++        auto combine = [&](ggml_tensor * residual, ggml_tensor * blk, ggml_tensor * inject) {
++            ggml_tensor * w = ggml_scale(ctx, ggml_sigmoid(ctx, inject), 2.0f);
++            return ggml_dsv4_hc_post(ctx, blk, residual, w, nullptr);
++        };
++
++        for (int l = 0; l < 2; ++l) {
++            ggml_tensor * inject = nullptr;
++            ggml_tensor * mixed  = mix(res_hc, &inject).first;
++
++            ggml_tensor * w_blk = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, n_embd, n_embd);
++            ggml_tensor * blk   = ggml_mul_mat(ctx, w_blk, mixed);
++
++            res_hc = combine(res_hc, blk, inject);
++        }
++
++        verify.push_back(res_hc);
++
++        ggml_tensor * inject = nullptr;
++        auto [mixed, lo_inject] = mix(res_hc, &inject);
++        verify.push_back(lo_inject);
++        ggml_set_name(mixed, "out");
++        verify.push_back(mixed);
++
++        return mixed;
++    }
++
++    void initialize_tensors(ggml_context * ctx) override {
++        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
++            if (t->op != GGML_OP_NONE) {
++                continue;
++            }
++            if (strcmp(t->name, "w_norm") == 0) {
++                init_tensor_uniform(t, 0.5f, 1.5f);
++            } else if (strcmp(t->name, "embd") == 0) {
++                init_tensor_uniform(t, -1.0f, 1.0f);
++            } else {
++                init_tensor_uniform(t, -0.1f, 0.1f);
++            }
++        }
++    }
++};
++
+ // GGML_OP_SSM_CONV + GGML_OP_ADD (channel-wise bias, optional) + GGML_OP_UNARY(SILU) (fused operation)
+ struct test_ssm_conv_bias_silu : public test_case {
+     const ggml_type type;
+@@ -4153,6 +4257,12 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
+         test_cases.emplace_back(new test_dsv4_hc_weights(31,   n_tokens, true));
+         test_cases.emplace_back(new test_dsv4_hc_weights(31,   n_tokens, false, true));
+     }
++    // 1..3 tokens take both fused kernels, 4..8 only the hc_post + norm one, 17 neither
++    for (int64_t n_embd : {1024, 2048}) {
++        for (int64_t n_tokens : {1, 2, 3, 4, 5, 8, 17}) {
++            test_cases.emplace_back(new test_qwen4exp_hc(n_embd, n_tokens));
++        }
++    }
+     for (int64_t n_embd : {96, 256}) {
+         for (int64_t n_tokens : {1, 64}) {
+             test_cases.emplace_back(new test_dsv4_hc_chain(GGML_TYPE_Q4_0, n_embd, n_tokens, true,  true));
+@@ -4829,6 +4939,9 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
+ #endif
+ 
+ void add_perf_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases) {
++    for (int64_t n_tokens : {1, 4, 8}) {
++        test_cases.emplace_back(new test_qwen4exp_hc(2048, n_tokens));
++    }
+ 
+     // RMS_NORM and fused variants at decode and prefill shapes
+     for (int64_t n_tokens : {1, 512}) {
+-- 
+2.50.1 (Apple Git-155)
+

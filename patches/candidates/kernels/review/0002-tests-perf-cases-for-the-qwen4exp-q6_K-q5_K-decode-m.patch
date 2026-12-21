@@ -1,0 +1,35 @@
+From f305db3b17b35b5d15c93107295696d500c2d842 Mon Sep 17 00:00:00 2001
+From: Juni Kim <junikimm717@gmail.com>
+Date: Sat, 19 Dec 2026 07:51:56 -0500
+Subject: [PATCH 2/2] tests : perf cases for the qwen4exp q6_K / q5_K decode
+ matvec shapes
+
+MUL_MAT q6_K [2048 -> 12288] and q5_K [8192 -> 260] at 1, 2, 3, 4, 5, 8
+src1 rows (spec-decode verify), for test-backend-ops perf.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01N3WvBbAGRV1kVwMBqmcUAo
+---
+ tests/test-backend-ops/gemm.cpp | 6 ++++++
+ 1 file changed, 6 insertions(+)
+
+diff --git a/tests/test-backend-ops/gemm.cpp b/tests/test-backend-ops/gemm.cpp
+index 3ddf2b4..92e8e8d 100644
+--- a/tests/test-backend-ops/gemm.cpp
++++ b/tests/test-backend-ops/gemm.cpp
+@@ -1962,6 +1962,12 @@ void add_perf_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
+         }
+     }
+ 
++    // qwen4exp dense decode / spec-decode verify shapes: q6_K linear_attn_qkvz [2048 -> 12288], q5_K hc down [8192 -> 260]
++    for (int n : {1, 2, 3, 4, 5, 8}) {
++        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q6_K, GGML_TYPE_F32, 12288, n, 2048, {1, 1}, {1, 1}));
++        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q5_K, GGML_TYPE_F32,   260, n, 8192, {1, 1}, {1, 1}));
++    }
++
+     // LoRA at prefill: B is [rank, n_out], so K = rank
+     for (int64_t k : {16, 32, 48, 64}) {
+         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F16, GGML_TYPE_F32, 2048, 512, k, {1, 1}, {1, 1}));
+-- 
+2.50.1 (Apple Git-155)
+

@@ -1,0 +1,28 @@
+From 2b799efe16d74785cbefce1898acc0f5d97ec0cd Mon Sep 17 00:00:00 2001
+From: Juni Kim <junikimm717@gmail.com>
+Date: Sat, 19 Dec 2026 17:06:57 -0500
+Subject: [PATCH 2/2] metal: hc mix - lower register pressure in
+ kernel_hcx_post_down_q5_K, perf cases for 1..8 tokens [wip]
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01N3WvBbAGRV1kVwMBqmcUAo
+---
+ tests/test-backend-ops/fusion.cpp | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/tests/test-backend-ops/fusion.cpp b/tests/test-backend-ops/fusion.cpp
+index 7f2b14e..cba739f 100644
+--- a/tests/test-backend-ops/fusion.cpp
++++ b/tests/test-backend-ops/fusion.cpp
+@@ -5318,7 +5318,7 @@ void add_perf_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
+     for (int64_t n_tokens : {1, 4, 8}) {
+         test_cases.emplace_back(new test_qwen4exp_gdn(16, 32, n_tokens, 1));
+     }
+-    for (int64_t n_tokens : {1, 4, 8}) {
++    for (int64_t n_tokens : {1, 2, 3, 4, 5, 8}) {
+         test_cases.emplace_back(new test_qwen4exp_hc(2048, n_tokens));
+     }
+ 
+-- 
+2.50.1 (Apple Git-155)
+

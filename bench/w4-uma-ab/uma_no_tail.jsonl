@@ -1,0 +1,14 @@
+{"label": "uma_no_tail", "task": "write", "temp": 0.0, "prompt_n": 52, "pp_tps": 153.8, "gen": 512, "tg_tps": 127.6, "draft_n": 405, "accepted": 354, "accept_rate": 0.874}
+{"label": "uma_no_tail", "task": "prose", "temp": 0.0, "prompt_n": 56, "pp_tps": 231.2, "gen": 512, "tg_tps": 103.0, "draft_n": 357, "accepted": 282, "accept_rate": 0.79}
+{"label": "uma_no_tail", "task": "think", "temp": 0.0, "prompt_n": 68, "pp_tps": 259.5, "gen": 512, "tg_tps": 105.5, "draft_n": 347, "accepted": 285, "accept_rate": 0.821}
+{"label": "uma_no_tail", "task": "write", "temp": 1.0, "prompt_n": 52, "pp_tps": 222.7, "gen": 512, "tg_tps": 116.5, "draft_n": 494, "accepted": 349, "accept_rate": 0.706}
+{"label": "uma_no_tail", "task": "prose", "temp": 1.0, "prompt_n": 56, "pp_tps": 249.3, "gen": 512, "tg_tps": 92.1, "draft_n": 433, "accepted": 261, "accept_rate": 0.603}
+{"label": "uma_no_tail", "task": "think", "temp": 1.0, "prompt_n": 68, "pp_tps": 269.7, "gen": 512, "tg_tps": 94.3, "draft_n": 379, "accepted": 262, "accept_rate": 0.691}
+{"label": "uma_no_tail", "main_tg_tps": 106.5, "mean_tg_tps": 106.5}
+{"label": "uma_no_tail", "task": "write", "temp": 0.0, "prompt_n": 52, "pp_tps": 156.5, "gen": 512, "tg_tps": 127.8, "draft_n": 405, "accepted": 354, "accept_rate": 0.874}
+{"label": "uma_no_tail", "task": "prose", "temp": 0.0, "prompt_n": 56, "pp_tps": 231.7, "gen": 512, "tg_tps": 101.4, "draft_n": 357, "accepted": 282, "accept_rate": 0.79}
+{"label": "uma_no_tail", "task": "think", "temp": 0.0, "prompt_n": 68, "pp_tps": 254.4, "gen": 512, "tg_tps": 104.2, "draft_n": 347, "accepted": 285, "accept_rate": 0.821}
+{"label": "uma_no_tail", "task": "write", "temp": 1.0, "prompt_n": 52, "pp_tps": 232.7, "gen": 512, "tg_tps": 116.9, "draft_n": 494, "accepted": 349, "accept_rate": 0.706}
+{"label": "uma_no_tail", "task": "prose", "temp": 1.0, "prompt_n": 56, "pp_tps": 240.3, "gen": 512, "tg_tps": 91.8, "draft_n": 433, "accepted": 261, "accept_rate": 0.603}
+{"label": "uma_no_tail", "task": "think", "temp": 1.0, "prompt_n": 68, "pp_tps": 268.5, "gen": 512, "tg_tps": 95.8, "draft_n": 379, "accepted": 262, "accept_rate": 0.691}
+{"label": "uma_no_tail", "main_tg_tps": 106.3, "mean_tg_tps": 106.3}

@@ -1,0 +1,5 @@
+brew "cmake"
+brew "ninja"
+brew "uv"
+brew "node"
+brew "pi-coding-agent"

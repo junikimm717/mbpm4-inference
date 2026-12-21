@@ -1,0 +1,85 @@
+From 6e0ae61dcf9b5bcb4b572e09c55123f2c312bb88 Mon Sep 17 00:00:00 2001
+From: Juni Kim <junikimm717@gmail.com>
+Date: Sun, 20 Dec 2026 08:45:39 -0500
+Subject: [PATCH 38/42] metal : route F32 small-batch MUL_MAT (B=2..8) to FP32
+ MMA (GGML_METAL_F32_ROUTER_OPT)
+
+---
+ ggml/src/ggml-metal/ggml-metal-common.cpp | 29 +++++++++++++++++++++--
+ ggml/src/ggml-metal/ggml-metal-device.cpp |  5 +++-
+ 2 files changed, 31 insertions(+), 3 deletions(-)
+
+diff --git a/ggml/src/ggml-metal/ggml-metal-common.cpp b/ggml/src/ggml-metal/ggml-metal-common.cpp
+index 05cd293..16d8096 100644
+--- a/ggml/src/ggml-metal/ggml-metal-common.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-common.cpp
+@@ -149,7 +149,28 @@ static bool ggml_metal_op_mul_mat_mma_type_ok(const struct ggml_tensor * op) {
+ static int64_t ggml_metal_mul_mv_mma_rows_min(enum ggml_type type) {
+     switch (type) {
+         case GGML_TYPE_F32:
+-            return 6;
++            {
++                // On M4 Pro, mul_mv_ext_f32_f32 launches only 32 TGs x 2 sgs (64 sgs) for 256x2048
++                // at B=3..5 and spills 16-32B at 96 GPRs for B=4..5, whereas mul_mv_mma_f32_f32
++                // launches 32 TGs x 16 sgs (512 sgs) at 52 GPRs with 0 spills and exact FP32 MMA.
++                // GGML_METAL_F32_ROUTER_OPT=0 reverts to the stock threshold (6).
++                // GGML_METAL_F32_MMA_MIN overrides the threshold (1..16).
++                static const int64_t f32_min = [] {
++                    const char * opt = getenv("GGML_METAL_F32_ROUTER_OPT");
++                    if (opt != nullptr && atoi(opt) == 0) {
++                        return (int64_t) 6;
++                    }
++                    const char * min_env = getenv("GGML_METAL_F32_MMA_MIN");
++                    if (min_env != nullptr && *min_env) {
++                        const int v = atoi(min_env);
++                        if (v >= 1 && v <= GGML_METAL_MMA_ROWS_MAX) {
++                            return (int64_t) v;
++                        }
++                    }
++                    return (int64_t) 2;
++                }();
++                return f32_min;
++            }
+         case GGML_TYPE_TQ2_0:
+             return 5;
+         case GGML_TYPE_BF16:
+@@ -176,8 +197,12 @@ bool ggml_metal_op_mul_mat_use_mma(const struct ggml_tensor * op) {
+     // the batch shape goes into int16 function constants
+     const bool batch_ok = src1->ne[2] <= INT16_MAX && src1->ne[2]/src0->ne[2] <= INT16_MAX && src1->ne[3]/src0->ne[3] <= INT16_MAX;
+ 
++    // F32 MMA loads float4x4 (16-byte aligned); verify 16-byte alignment when src0 is F32
++    const bool src0_align_ok = src0->type != GGML_TYPE_F32 ||
++        (((uintptr_t) src0->data) % 16 == 0 && src0->nb[1] % 16 == 0 && src0->nb[2] % 16 == 0 && src0->nb[3] % 16 == 0);
++
+     return ggml_metal_op_mul_mat_may_use_mma(op) && ggml_metal_op_mul_mat_mma_type_ok(op) && batch_ok &&
+-        ((uintptr_t) src0->data) % 2 == 0 &&
++        ((uintptr_t) src0->data) % 2 == 0 && src0_align_ok &&
+         src1->ne[1] >= ggml_metal_mul_mv_mma_rows_min(src0->type) && src1->ne[1] <= GGML_METAL_MMA_ROWS_MAX &&
+         !ggml_is_transposed(src0) && !ggml_is_transposed(src1) &&
+         src1->nb[0] == sizeof(float) && src1->nb[1] % 16 == 0 && src1->nb[2] % 16 == 0 && src1->nb[3] % 16 == 0;
+diff --git a/ggml/src/ggml-metal/ggml-metal-device.cpp b/ggml/src/ggml-metal/ggml-metal-device.cpp
+index 971a22f..17642f3 100644
+--- a/ggml/src/ggml-metal/ggml-metal-device.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-device.cpp
+@@ -991,6 +991,7 @@ static ggml_metal_mma_tiling ggml_metal_op_mul_mat_mma_tiling(const ggml_tensor
+     static const int nsg_few  = ggml_metal_env_pow2("GGML_METAL_MMA_NSG_FEW",  GGML_METAL_MMA_NSG_FEW_ROWS,  1, 32);
+     static const int nsg_mid  = ggml_metal_env_pow2("GGML_METAL_MMA_NSG_MID",  GGML_METAL_MMA_NSG_MID_ROWS,  1, 32);
+     static const int nsg_many = ggml_metal_env_pow2("GGML_METAL_MMA_NSG_MANY", GGML_METAL_MMA_NSG_MANY_ROWS, 1, 32);
++    static const int f32_nsg  = ggml_metal_env_pow2("GGML_METAL_F32_MMA_NSG",  0,                            1, 32);
+     static const int nt_max   = ggml_metal_env_pow2("GGML_METAL_MMA_NT_MAX",   GGML_METAL_MMA_NT_MAX,        1, GGML_METAL_MMA_NT_MAX);
+     static const int64_t min_tg = [] {
+         const char * e = getenv("GGML_METAL_MMA_MIN_TG");
+@@ -1008,7 +1009,9 @@ static ggml_metal_mma_tiling ggml_metal_op_mul_mat_mma_tiling(const ggml_tensor
+     const int64_t n_steps = ne00/ggml_metal_mul_mv_mma_k_step(type, res.rt);
+ 
+     int nsg = nsg_many;
+-    if (ne01 <= GGML_METAL_MMA_FEW_ROWS) {
++    if (type == GGML_TYPE_F32 && f32_nsg > 0) {
++        nsg = f32_nsg;
++    } else if (ne01 <= GGML_METAL_MMA_FEW_ROWS) {
+         nsg = nsg_few;
+     } else if (ne01 <= GGML_METAL_MMA_MANY_ROWS) {
+         nsg = nsg_mid;
+-- 
+2.50.1 (Apple Git-155)
+

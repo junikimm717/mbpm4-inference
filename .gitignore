@@ -1,0 +1,17 @@
+models/
+vendor/
+*.gguf
+*.tar.gz
+*.tgz
+.DS_Store
+**/__pycache__/
+*.pyc
+pi-agent/auth.json
+pi-agent/models-store.json
+pi-agent/sessions/
+bench/**/*.server.log
+server.log
+tools/asm-out/
+tools/third_party/
+tools/mtp-distill/.venv/
+tools/mtp-distill/teacher_extract

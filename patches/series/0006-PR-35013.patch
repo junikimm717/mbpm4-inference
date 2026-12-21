@@ -1,0 +1,113 @@
+From 8dc006a3880b8cbc61ebc4715c5f2eae2ca47d62 Mon Sep 17 00:00:00 2001
+From: x <x@x>
+Date: Fri, 18 Dec 2026 21:55:51 -0500
+Subject: [PATCH 6/8] PR #35013
+
+---
+ ggml/src/ggml-metal/ggml-metal-ops.cpp |  5 ++++-
+ ggml/src/ggml-metal/kernels/ssm.metal  | 12 ++++++++++--
+ tests/test-backend-ops/fusion.cpp      |  8 ++++++++
+ tests/test-backend-ops/recurrent.cpp   |  9 +++++++++
+ 4 files changed, 31 insertions(+), 3 deletions(-)
+
+diff --git a/ggml/src/ggml-metal/ggml-metal-ops.cpp b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+index 886892d..781cb80 100644
+--- a/ggml/src/ggml-metal/ggml-metal-ops.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+@@ -1897,7 +1897,10 @@ int ggml_metal_op_ssm_conv(ggml_metal_op_t ctx, int idx) {
+         ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(op->src[1]), 2);
+         ggml_metal_encoder_set_buffer(enc, bid_dst, 3);
+ 
+-        ggml_metal_encoder_dispatch_threadgroups(enc, ne01, ne1, ne02, 1, 1, 1);
++        const int nth = std::min((int) ne01, std::min(32, ggml_metal_pipeline_max_theads_per_threadgroup(pipeline)));
++        const int ntg = (ne01 - 1) / nth + 1;
++
++        ggml_metal_encoder_dispatch_threadgroups(enc, ntg, ne1, ne02, nth, 1, 1);
+     }
+ 
+     if (n_fuse > 1 && ggml_metal_fusion_info_debug(ctx->finfo) > 1) {
+diff --git a/ggml/src/ggml-metal/kernels/ssm.metal b/ggml/src/ggml-metal/kernels/ssm.metal
+index c9db898..104cea0 100644
+--- a/ggml/src/ggml-metal/kernels/ssm.metal
++++ b/ggml/src/ggml-metal/kernels/ssm.metal
+@@ -12,10 +12,14 @@ kernel void kernel_ssm_conv_f32_f32(
+         uint3 tgpig[[threadgroup_position_in_grid]],
+         uint3 tpitg[[thread_position_in_threadgroup]],
+         uint3   ntg[[threads_per_threadgroup]]) {
+-    const int64_t ir = tgpig.x;
++    const int64_t ir = int64_t(tgpig.x)*ntg.x + tpitg.x;
+     const int64_t i2 = tgpig.y;
+     const int64_t i3 = tgpig.z;
+ 
++    if (ir >= args.ne01) {
++        return;
++    }
++
+     const int64_t nc  = FC_ssm_conv_nc;
+   //const int64_t ncs = args.ne00;
+   //const int64_t nr  = args.ne01;
+@@ -43,10 +47,14 @@ kernel void kernel_ssm_conv_f32_f32_4(
+         uint3 tgpig[[threadgroup_position_in_grid]],
+         uint3 tpitg[[thread_position_in_threadgroup]],
+         uint3   ntg[[threads_per_threadgroup]]) {
+-    const int64_t ir = tgpig.x;
++    const int64_t ir = int64_t(tgpig.x)*ntg.x + tpitg.x;
+     const int64_t i2 = tgpig.y;
+     const int64_t i3 = tgpig.z;
+ 
++    if (ir >= args.ne01) {
++        return;
++    }
++
+     const int64_t nc  = FC_ssm_conv_nc;
+   //const int64_t ncs = args.ne00;
+   //const int64_t nr  = args.ne01;
+diff --git a/tests/test-backend-ops/fusion.cpp b/tests/test-backend-ops/fusion.cpp
+index 58cbdde..791d68b 100644
+--- a/tests/test-backend-ops/fusion.cpp
++++ b/tests/test-backend-ops/fusion.cpp
+@@ -4415,6 +4415,14 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
+     test_cases.emplace_back(new test_ssm_conv_bias_silu(GGML_TYPE_BF16, {2 * 4, 1024, 2, 1}, {4, 1024, 1, 1}, true));
+     test_cases.emplace_back(new test_ssm_conv_bias_silu(GGML_TYPE_BF16, {4 - 1 + 64, 1024, 2, 1}, {4, 1024, 1, 1}, false));
+ 
++    // non-multiple-of-32 channel counts for single-token decode
++    for (int64_t d_conv : {4, 7}) {
++        for (int64_t d_inner : {1, 17, 37}) {
++            test_cases.emplace_back(new test_ssm_conv_bias_silu(
++                GGML_TYPE_F32, {d_conv, d_inner, 1, 1}, {d_conv, d_inner, 1, 1}, false));
++        }
++    }
++
+     for (bool use_silu : {false, true}) {
+         for (bool has_state_cpy : {false, true}) {
+             for (int64_t n_t : {1, 2, 64, 200}) {
+diff --git a/tests/test-backend-ops/recurrent.cpp b/tests/test-backend-ops/recurrent.cpp
+index 5bee902..5d874cb 100644
+--- a/tests/test-backend-ops/recurrent.cpp
++++ b/tests/test-backend-ops/recurrent.cpp
+@@ -536,6 +536,14 @@ void add_eval_cases_recurrent(std::vector<std::unique_ptr<test_case>> & test_cas
+         }
+     }
+ 
++    // non-multiple-of-32 channel counts for single-token decode
++    for (int64_t d_conv : {4, 7}) {
++        for (int64_t d_inner : {1, 17, 37}) {
++            test_cases.emplace_back(new test_ssm_conv(GGML_TYPE_F32, {d_conv, d_inner, 1, 1}, {d_conv, d_inner, 1, 1}));
++            test_cases.emplace_back(new test_ssm_conv(GGML_TYPE_F32, {d_conv, d_inner, 4, 1}, {d_conv, d_inner, 1, 1}));
++        }
++    }
++
+     // BF16 input and result: short and long token kernels
+     test_cases.emplace_back(new test_ssm_conv(GGML_TYPE_BF16, {2 * 4, 1024, 2, 1}, {4, 1024, 1, 1}));
+     test_cases.emplace_back(new test_ssm_conv(GGML_TYPE_BF16, {4 - 1 + 64, 1024, 2, 1}, {4, 1024, 1, 1}));
+@@ -717,6 +725,7 @@ void add_perf_cases_recurrent(std::vector<std::unique_ptr<test_case>> & test_cas
+     test_cases.emplace_back(new test_ssm_conv(GGML_TYPE_F32, {515, 3328, 1, 1}, {4, 3328, 1, 1})); // prefill
+     test_cases.emplace_back(new test_ssm_conv(GGML_TYPE_F32, {937, 8192, 1, 1}, {4, 8192, 1, 1})); // prefill
+     test_cases.emplace_back(new test_ssm_conv(GGML_TYPE_F32, {4,   3328, 1, 1}, {4, 3328, 1, 1}));  // generate
++    test_cases.emplace_back(new test_ssm_conv(GGML_TYPE_F32, {7,   2048, 1, 1}, {7, 2048, 1, 1}));  // LFM3 generate
+     test_cases.emplace_back(new test_ssm_scan(GGML_TYPE_F32, 96, 64, 128, 8, 512, 1)); // Nemotron-3-Puzzle prefill
+     test_cases.emplace_back(new test_ssm_scan(GGML_TYPE_F32, 96, 64, 128, 8, 1,   1)); // Nemotron-3-Puzzle generate
+     test_cases.emplace_back(new test_ssm_scan(GGML_TYPE_F32, 128, 64, 48, 1, 512, 1)); // prefill
+-- 
+2.50.1 (Apple Git-155)
+

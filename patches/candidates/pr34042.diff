@@ -1,0 +1,227 @@
+diff --git a/ggml/src/ggml-metal/ggml-metal-device.m b/ggml/src/ggml-metal/ggml-metal-device.m
+index f6b1dee0646c..018aa6e569b3 100644
+--- a/ggml/src/ggml-metal/ggml-metal-device.m
++++ b/ggml/src/ggml-metal/ggml-metal-device.m
+@@ -1875,7 +1875,7 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
+ 
+                 // the non-vec kernels attend over a contiguous copy of the referenced rows:
+                 // - F16/BF16/F8_E4M3 K/V is gathered directly in the K/V cache type
+-                // - quantized K/V is first dequantized with kernel_flash_attn_ext_kv_*_f16
++                // - quantized K/V is gathered and dequantized directly to F16 with kernel_flash_attn_ext_rows_*
+                 // - other types keep attending to the whole cache (dense mask)
+                 switch (op->src[1]->type) {
+                     case GGML_TYPE_F16:
+diff --git a/ggml/src/ggml-metal/ggml-metal-ops.cpp b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+index 23405cfe73bc..886892d561cf 100644
+--- a/ggml/src/ggml-metal/ggml-metal-ops.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+@@ -3500,6 +3500,12 @@ static ggml_type ggml_metal_op_flash_attn_ext_kv_type(const ggml_tensor * op) {
+ static bool ggml_metal_op_flash_attn_ext_dequant_kv(const ggml_tensor * op) {
+     assert(op->op == GGML_OP_FLASH_ATTN_EXT);
+ 
++    // with kv_rows, the non-vec path dequantizes only the referenced rows in rows_gather
++    // and the vec path dequantizes inline
++    if (op->src[5] != nullptr) {
++        return false;
++    }
++
+     return ggml_is_quantized(op->src[1]->type) &&
+         ggml_metal_op_flash_attn_ext_kv_type(op) == GGML_TYPE_F16;
+ }
+@@ -3533,7 +3539,7 @@ size_t ggml_metal_op_flash_attn_ext_extra_pad(const ggml_tensor * op) {
+     const bool has_rows = op->src[5] != nullptr;
+     const bool rows_gather = has_rows && !ggml_metal_op_flash_attn_ext_use_vec(op);
+     const bool dequant_kv = ggml_metal_op_flash_attn_ext_dequant_kv(op);
+-    const ggml_type kv_type = dequant_kv ? GGML_TYPE_F16 : op->src[1]->type;
++    const ggml_type kv_type = ggml_metal_op_flash_attn_ext_kv_type(op);
+ 
+     // note: when V is a view of K, the compact V is read from the compact K with K's row stride
+     const bool v_is_view_of_k = (rows_gather || dequant_kv) && ggml_metal_op_flash_attn_ext_v_is_view_of_k(op);
+@@ -3651,6 +3657,11 @@ size_t ggml_metal_op_flash_attn_ext_extra_kv_f16(const ggml_tensor * op) {
+         return 0;
+     }
+ 
++    // the kv_rows path never needs a full-cache F16 scratch buffer
++    if (op->src[5] != nullptr) {
++        return 0;
++    }
++
+     // the sparse path dequantizes the KV inline for all batch sizes
+     if (ggml_metal_op_flash_attn_ext_n_kv_max_sparse(op) != 0) {
+         return 0;
+@@ -3823,12 +3834,12 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
+     const bool use_vec = ggml_metal_op_flash_attn_ext_use_vec(op);
+ 
+     // with kv_rows, the non-vec path gathers the referenced rows into a contiguous buffer of the
+-    // attention type - quantized KV is first dequantized with the F16 pass
++    // attention type - quantized KV is dequantized directly to F16 during the gather
+     const bool rows_gather = has_rows && !use_vec;
+ 
+-    // the vec kernels dequantize the KV inline; no need for the F16 dequant pass in the sparse path
++    // the vec kernels dequantize the KV inline; no need for the F16 dequant pass in the sparse or kv_rows paths
+     const bool dequant_kv = ggml_metal_op_flash_attn_ext_dequant_kv(op);
+-    const ggml_type kv_type = dequant_kv ? GGML_TYPE_F16 : op->src[1]->type;
++    const ggml_type kv_type = ggml_metal_op_flash_attn_ext_kv_type(op);
+ 
+     ggml_metal_buffer_id bid_idx = bid_kv_f16;
+     bid_idx.offs += ggml_metal_op_flash_attn_ext_extra_kv_f16(op);
+@@ -3943,6 +3954,12 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
+         const bool v_is_view_of_k = ggml_metal_op_flash_attn_ext_v_is_view_of_k(op);
+ 
+         GGML_ASSERT(ne20 % 4 == 0);
++        if (ggml_is_quantized(op->src[1]->type)) {
++            GGML_ASSERT(ne10 % ggml_blck_size(op->src[1]->type) == 0);
++            GGML_ASSERT(ne20 % ggml_blck_size(op->src[2]->type) == 0);
++            GGML_ASSERT(nb10 == ggml_type_size(op->src[1]->type));
++            GGML_ASSERT(nb20 == ggml_type_size(op->src[2]->type));
++        }
+ 
+         const size_t k_size = GGML_PAD(ggml_row_size(kv_type, ne10)*(size_t) ne11_attn*ne12*ne03, 16);
+ 
+@@ -3958,7 +3975,7 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
+             /*.nb22    =*/ nb22_attn,
+         };
+ 
+-        auto pipeline0 = ggml_metal_library_get_pipeline_flash_attn_ext_rows(lib, op, kv_type);
++        auto pipeline0 = ggml_metal_library_get_pipeline_flash_attn_ext_rows(lib, op, op->src[1]->type);
+         const int nth = std::min(ggml_metal_pipeline_max_theads_per_threadgroup(pipeline0), 64);
+ 
+         ggml_metal_encoder_set_pipeline(enc, pipeline0);
+diff --git a/ggml/src/ggml-metal/kernels/fa_aux.metal b/ggml/src/ggml-metal/kernels/fa_aux.metal
+index e196452bc74b..f45795dc14b4 100644
+--- a/ggml/src/ggml-metal/kernels/fa_aux.metal
++++ b/ggml/src/ggml-metal/kernels/fa_aux.metal
+@@ -52,7 +52,7 @@ template [[host_name("kernel_flash_attn_ext_kv_q8_0_f16")]] kernel kernel_flash_
+ // - one threadgroup per (row, stream); the attention is then run as a standard dense op over the
+ //   gathered rows, which avoids the per-tile K/V gather in the main kernels
+ // - negative rows are padding: filled with zeros, their mask entries are -INF so they contribute nothing
+-// - T is the K/V cache type, or F16 for the dequantized scratch
++// - T is the K/V cache type
+ template <typename T>
+ kernel void kernel_flash_attn_ext_rows(
+         constant ggml_metal_kargs_flash_attn_ext_rows & args,
+@@ -134,6 +134,106 @@ template [[host_name("kernel_flash_attn_ext_rows_bf16")]] kernel kernel_flash_at
+ #endif
+ template [[host_name("kernel_flash_attn_ext_rows_f8_e4m3")]] kernel kernel_flash_attn_ext_rows_t kernel_flash_attn_ext_rows<uint8_t>;
+ 
++// gather and dequantize the quantized K/V cache rows referenced by the kv_rows lists directly to contiguous F16 buffers
++// - one threadgroup per (row, stream); each thread dequantizes one half-block of 16 elements (4 half4 = 32 bytes)
++// - negative rows are padding: filled with zeros, their mask entries are -INF so they contribute nothing
++template <
++    typename block_t,
++    short QK,
++    void (*deq_t4x4)(device const block_t *, short, thread float4x4 &)>
++kernel void kernel_flash_attn_ext_rows_q(
++        constant ggml_metal_kargs_flash_attn_ext_rows & args,
++        device const char * k_src,
++        device const char * v_src,
++        device const int  * rows,
++        device       char * dst,
++        uint3   tgpig[[threadgroup_position_in_grid]],
++        ushort  tiitg[[thread_index_in_threadgroup]],
++        ushort3   ntg[[threads_per_threadgroup]]) {
++    constexpr int64_t n_hb = QK/16;
++
++    const int64_t i1 = tgpig[0]; // row index
++    const int64_t i3 = tgpig[1]; // stream
++
++    const int64_t row = rows[i1 + i3*args.ne11];
++
++    // gathered layout: [DK, n_rows, n_head_kv, n_streams] and [DV, n_rows, n_head_kv, n_streams] in F16
++    device half4 * k_dst = (device half4 *) (dst + i3*args.ne_12_2*args.ne11*args.ne10*sizeof(half));
++    device half4 * v_dst = (device half4 *) (dst + args.v_off + i3*args.ne_12_2*args.ne11*args.ne20*sizeof(half));
++
++    // K: all heads of this row
++    {
++        const int64_t per_head = args.ne10/16;
++
++        for (int64_t i = tiitg; i < args.ne_12_2*per_head; i += ntg.x) {
++            const int64_t i2 = i/per_head;
++            const int64_t ih = i%per_head;
++
++            device half4 * dst4 = k_dst + ((i2*args.ne11 + i1)*per_head + ih)*4;
++
++            if (row >= 0) {
++                const int64_t ib = ih/n_hb;
++                const short   il = (short) (ih%n_hb);
++
++                device const block_t * src = (device const block_t *) (k_src + row*args.nb11 + i2*args.nb12) + ib;
++
++                float4x4 reg;
++                deq_t4x4(src, il, reg);
++
++                dst4[0] = (half4) reg[0];
++                dst4[1] = (half4) reg[1];
++                dst4[2] = (half4) reg[2];
++                dst4[3] = (half4) reg[3];
++            } else {
++                dst4[0] = half4(0.0h);
++                dst4[1] = half4(0.0h);
++                dst4[2] = half4(0.0h);
++                dst4[3] = half4(0.0h);
++            }
++        }
++    }
++
++    // V: all heads of this row (skipped when V is a view of K, where args.ne20 == 0)
++    {
++        const int64_t per_head = args.ne20/16;
++
++        for (int64_t i = tiitg; i < args.ne_12_2*per_head; i += ntg.x) {
++            const int64_t i2 = i/per_head;
++            const int64_t ih = i%per_head;
++
++            device half4 * dst4 = v_dst + ((i2*args.ne11 + i1)*per_head + ih)*4;
++
++            if (row >= 0) {
++                const int64_t ib = ih/n_hb;
++                const short   il = (short) (ih%n_hb);
++
++                device const block_t * src = (device const block_t *) (v_src + row*args.nb21 + i2*args.nb22) + ib;
++
++                float4x4 reg;
++                deq_t4x4(src, il, reg);
++
++                dst4[0] = (half4) reg[0];
++                dst4[1] = (half4) reg[1];
++                dst4[2] = (half4) reg[2];
++                dst4[3] = (half4) reg[3];
++            } else {
++                dst4[0] = half4(0.0h);
++                dst4[1] = half4(0.0h);
++                dst4[2] = half4(0.0h);
++                dst4[3] = half4(0.0h);
++            }
++        }
++    }
++}
++
++typedef decltype(kernel_flash_attn_ext_rows_q<block_q8_0, 32, dequantize_q8_0>) kernel_flash_attn_ext_rows_q_t;
++
++template [[host_name("kernel_flash_attn_ext_rows_q4_0")]] kernel kernel_flash_attn_ext_rows_q_t kernel_flash_attn_ext_rows_q<block_q4_0, 32, dequantize_q4_0>;
++template [[host_name("kernel_flash_attn_ext_rows_q4_1")]] kernel kernel_flash_attn_ext_rows_q_t kernel_flash_attn_ext_rows_q<block_q4_1, 32, dequantize_q4_1>;
++template [[host_name("kernel_flash_attn_ext_rows_q5_0")]] kernel kernel_flash_attn_ext_rows_q_t kernel_flash_attn_ext_rows_q<block_q5_0, 32, dequantize_q5_0>;
++template [[host_name("kernel_flash_attn_ext_rows_q5_1")]] kernel kernel_flash_attn_ext_rows_q_t kernel_flash_attn_ext_rows_q<block_q5_1, 32, dequantize_q5_1>;
++template [[host_name("kernel_flash_attn_ext_rows_q8_0")]] kernel kernel_flash_attn_ext_rows_q_t kernel_flash_attn_ext_rows_q<block_q8_0, 32, dequantize_q8_0>;
++
+ constant bool FC_flash_attn_ext_pad_has_mask [[function_constant(FC_FLASH_ATTN_EXT_PAD + 0)]];
+ constant bool FC_flash_attn_ext_pad_has_rows [[function_constant(FC_FLASH_ATTN_EXT_PAD + 1)]];
+ 
+diff --git a/tests/test-backend-ops/attention.cpp b/tests/test-backend-ops/attention.cpp
+index 4a68d01556f7..50a1696cc9bc 100644
+--- a/tests/test-backend-ops/attention.cpp
++++ b/tests/test-backend-ops/attention.cpp
+@@ -1743,6 +1743,13 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
+     test_cases.emplace_back(new test_flash_attn_ext_kv_rows(128, 4, 1, 1000, 257, 3, 2, GGML_TYPE_F8_E4M3, true, true));
+     test_cases.emplace_back(new test_flash_attn_ext_kv_rows(64, 2, 1, 1000, 257, 256, 2, GGML_TYPE_F8_E4M3, true, true));
+     test_cases.emplace_back(new test_flash_attn_ext_kv_rows(512, 2, 2, 1000, 256, 64, 2, GGML_TYPE_F8_E4M3));
++    test_cases.emplace_back(new test_flash_attn_ext_kv_rows(64, 2, 1, 1000, 257, 256, 2, GGML_TYPE_Q8_0, true, true));
++    test_cases.emplace_back(new test_flash_attn_ext_kv_rows(64, 2, 1, 1000, 257, 256, 2, GGML_TYPE_Q4_0, true, true));
++    test_cases.emplace_back(new test_flash_attn_ext_kv_rows(128, 4, 1, 1000, 256, 64, 2, GGML_TYPE_Q4_0));
++    test_cases.emplace_back(new test_flash_attn_ext_kv_rows(128, 4, 1, 1000, 257, 64, 2, GGML_TYPE_Q4_1, true));
++    test_cases.emplace_back(new test_flash_attn_ext_kv_rows(128, 4, 1, 1000, 257, 64, 2, GGML_TYPE_Q5_0, true));
++    test_cases.emplace_back(new test_flash_attn_ext_kv_rows(128, 4, 1, 1000, 257, 64, 2, GGML_TYPE_Q5_1, true));
++    test_cases.emplace_back(new test_flash_attn_ext_kv_rows(512, 2, 2, 1000, 256, 64, 2, GGML_TYPE_Q8_0, false, true));
+     for (int64_t nb : {1, 3, 8, 64, 512}) {
+         for (int64_t n_slices : {1, 4}) {
+             test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 8, 4096, 1024, nb, n_slices));

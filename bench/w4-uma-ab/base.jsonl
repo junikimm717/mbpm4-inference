@@ -1,0 +1,14 @@
+{"label": "base", "task": "write", "temp": 0.0, "prompt_n": 52, "pp_tps": 143.9, "gen": 512, "tg_tps": 125.5, "draft_n": 399, "accepted": 349, "accept_rate": 0.875}
+{"label": "base", "task": "prose", "temp": 0.0, "prompt_n": 56, "pp_tps": 224.5, "gen": 512, "tg_tps": 102.8, "draft_n": 358, "accepted": 284, "accept_rate": 0.793}
+{"label": "base", "task": "think", "temp": 0.0, "prompt_n": 68, "pp_tps": 238.6, "gen": 512, "tg_tps": 104.1, "draft_n": 350, "accepted": 286, "accept_rate": 0.817}
+{"label": "base", "task": "write", "temp": 1.0, "prompt_n": 52, "pp_tps": 214.5, "gen": 512, "tg_tps": 112.8, "draft_n": 490, "accepted": 347, "accept_rate": 0.708}
+{"label": "base", "task": "prose", "temp": 1.0, "prompt_n": 56, "pp_tps": 206.7, "gen": 512, "tg_tps": 91.4, "draft_n": 435, "accepted": 270, "accept_rate": 0.621}
+{"label": "base", "task": "think", "temp": 1.0, "prompt_n": 68, "pp_tps": 226.8, "gen": 512, "tg_tps": 97.1, "draft_n": 373, "accepted": 267, "accept_rate": 0.716}
+{"label": "base", "main_tg_tps": 105.6, "mean_tg_tps": 105.6}
+{"label": "base", "task": "write", "temp": 0.0, "prompt_n": 52, "pp_tps": 148.4, "gen": 512, "tg_tps": 125.1, "draft_n": 399, "accepted": 349, "accept_rate": 0.875}
+{"label": "base", "task": "prose", "temp": 0.0, "prompt_n": 56, "pp_tps": 219.4, "gen": 512, "tg_tps": 102.3, "draft_n": 358, "accepted": 284, "accept_rate": 0.793}
+{"label": "base", "task": "think", "temp": 0.0, "prompt_n": 68, "pp_tps": 229.0, "gen": 512, "tg_tps": 104.6, "draft_n": 350, "accepted": 286, "accept_rate": 0.817}
+{"label": "base", "task": "write", "temp": 1.0, "prompt_n": 52, "pp_tps": 221.8, "gen": 512, "tg_tps": 114.2, "draft_n": 490, "accepted": 347, "accept_rate": 0.708}
+{"label": "base", "task": "prose", "temp": 1.0, "prompt_n": 56, "pp_tps": 231.1, "gen": 512, "tg_tps": 92.6, "draft_n": 435, "accepted": 270, "accept_rate": 0.621}
+{"label": "base", "task": "think", "temp": 1.0, "prompt_n": 68, "pp_tps": 255.2, "gen": 512, "tg_tps": 97.8, "draft_n": 373, "accepted": 267, "accept_rate": 0.716}
+{"label": "base", "main_tg_tps": 106.1, "mean_tg_tps": 106.1}

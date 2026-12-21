@@ -1,0 +1,288 @@
+From b3a01337f6d89b2c1eee328f10a1a710f2c3fa92 Mon Sep 17 00:00:00 2001
+From: Juni Kim <junikimm717@gmail.com>
+Date: Sun, 20 Dec 2026 07:12:16 -0500
+Subject: [PATCH 33/34] qwen4exp : offload PLE prefetch_next madvise to
+ background worker (LLAMA_QWEN4_PLE_PREFETCH_ASYNC)
+
+Offload llama_prefetch() / madvise(MADV_WILLNEED) calls in
+llama_model_qwen4exp::prefetch_next() onto a persistent single-thread
+background worker owned by llama_model_qwen4exp, eliminating the 60-75 us
+per-draft synchronous madvise stall on the main thread between MTP drafts.
+
+- Bounded 512-entry ring buffer of raw (addr, len) llama_memory_range pairs;
+  hot-row cache filtering stays on the main thread and the worker only calls
+  llama_prefetch(), which sorts and coalesces page ranges.
+- Worker is lazily started on first async prefetch and joined inside
+  ~llama_model_qwen4exp() before ~llama_model() unmaps the GGUF file.
+- Fix ple_prefetch_next GGML_TRACE span to bracket the full prefetch_next()
+  work (including enqueue or sync madvise) instead of emitting a (t, t)
+  instant marker before llama_prefetch_rows().
+- Kill switch: LLAMA_QWEN4_PLE_PREFETCH_ASYNC=0 restores synchronous madvise.
+---
+ src/models/models.h     |  12 ++-
+ src/models/qwen4exp.cpp | 158 +++++++++++++++++++++++++++++++++++++---
+ 2 files changed, 158 insertions(+), 12 deletions(-)
+
+diff --git a/src/models/models.h b/src/models/models.h
+index 6927a4b..dc444dc 100644
+--- a/src/models/models.h
++++ b/src/models/models.h
+@@ -3227,17 +3227,20 @@ struct llama_model_clef_omni : public llama_model_qwen3vlmoe {
+ };
+ 
+ struct llama_model_qwen4exp : public llama_model_base {
+-    llama_model_qwen4exp(const struct llama_model_params & params) : llama_model_base(params) {}
++    llama_model_qwen4exp(const struct llama_model_params & params);
++    ~llama_model_qwen4exp() override;
+ 
+     class llm_graph_input_kpool;
+     struct ple_row_cache;
++    struct ple_prefetch_worker;
+ 
+     void load_arch_hparams(llama_model_loader & ml) override;
+     void load_arch_tensors(llama_model_loader & ml) override;
+     uint32_t graph_nodes_per_tensor() const override { return 32; }
+     memory_layers get_memory_layers(const llama_memory_params & params, const llama_cparams & cparams) const override;
+ 
+-    // reads ahead the PLE rows of the next tokens of a lazily mapped table (LLAMA_QWEN4_PLE_PREFETCH_NEXT=0 disables)
++    // reads ahead the PLE rows of the next tokens of a lazily mapped table
++    // (LLAMA_QWEN4_PLE_PREFETCH_NEXT=0 disables; LLAMA_QWEN4_PLE_PREFETCH_ASYNC=0 runs madvise synchronously)
+     void prefetch_next(const llama_memory_i * mem, llama_seq_id seq_id, const llama_token * tokens, int32_t n_tokens, int32_t i0) const override;
+ 
+     // if false, the derived model does not use the LM head and builds its own output
+@@ -3387,6 +3390,11 @@ struct llama_model_qwen4exp : public llama_model_base {
+     // RAM cache of hot rows of a lazily mapped per_layer_token_embd, shared by all contexts (created on first use)
+     mutable std::mutex                     ple_cache_mtx;
+     mutable std::shared_ptr<ple_row_cache> ple_cache;
++
++    // background worker that executes madvise(MADV_WILLNEED) for prefetch_next() off the main thread;
++    // owned here (created lazily on first async prefetch) so ~llama_model_qwen4exp() joins it before ~llama_model() unmaps the file
++    mutable std::once_flag                       ple_prefetcher_once;
++    mutable std::unique_ptr<ple_prefetch_worker> ple_prefetcher;
+ };
+ 
+ // Qwen4 MoE backbone evaluated without memory, with the clef decision head
+diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
+index 165ab4a..1982e25 100644
+--- a/src/models/qwen4exp.cpp
++++ b/src/models/qwen4exp.cpp
+@@ -2,14 +2,17 @@
+ #include "llama-impl.h"
+ #include "llama-memory-hybrid-idx.h"
+ #include "llama-memory-recurrent.h"
++#include "llama-mmap.h"
+ 
+ #include <algorithm>
+ #include <array>
+ #include <cinttypes>
++#include <condition_variable>
+ #include <cstdlib>
+ #include <cstring>
+ #include <memory>
+ #include <mutex>
++#include <thread>
+ 
+ // bad metadata must be catchable: GGML_ASSERT aborts the whole process
+ static void qwen4exp_require_nonzero(const llama_model_loader & ml, llm_kv kid, uint32_t value) {
+@@ -1980,11 +1983,106 @@ static void qwen4exp_ple_rows(const llama_hparams & hparams, llama_token tok, co
+     }
+ }
+ 
++// Persistent single-thread worker for asynchronous PLE prefetching.
++// Only handles raw (addr, len) memory ranges via llama_prefetch(); never touches mutable PLE cache state.
++// Owned by llama_model_qwen4exp so its destructor joins the worker before ~llama_model() unmaps the GGUF file.
++struct llama_model_qwen4exp::ple_prefetch_worker {
++    static constexpr size_t MAX_QUEUED = 512;
++
++    std::mutex                                 mtx;
++    std::condition_variable                    cv;
++    std::array<llama_memory_range, MAX_QUEUED> ring = {};
++    size_t                                     head  = 0;
++    size_t                                     count = 0;
++    bool                                       stop  = false;
++    std::thread                                worker;
++
++    ple_prefetch_worker() {
++        worker = std::thread([this]() { run(); });
++    }
++
++    ~ple_prefetch_worker() {
++        {
++            std::lock_guard<std::mutex> lock(mtx);
++            stop = true;
++        }
++        cv.notify_one();
++        if (worker.joinable()) {
++            worker.join();
++        }
++    }
++
++    void enqueue(const llama_memory_range * ranges, size_t n) {
++        if (n == 0) {
++            return;
++        }
++        bool wake = false;
++        {
++            std::lock_guard<std::mutex> lock(mtx);
++            if (stop) {
++                return;
++            }
++            wake = (count == 0);
++            if (n >= MAX_QUEUED) {
++                // incoming batch exceeds capacity: keep only the newest tail
++                ranges += n - MAX_QUEUED;
++                n = MAX_QUEUED;
++                head  = 0;
++                count = 0;
++            } else if (count + n > MAX_QUEUED) {
++                // drop oldest (stale) advisory entries to make room for fresher tokens
++                const size_t drop = count + n - MAX_QUEUED;
++                head  = (head + drop) % MAX_QUEUED;
++                count -= drop;
++            }
++            for (size_t i = 0; i < n; ++i) {
++                ring[(head + count) % MAX_QUEUED] = ranges[i];
++                ++count;
++            }
++        }
++        if (wake) {
++            cv.notify_one();
++        }
++    }
++
++private:
++    void run() {
++        std::array<llama_memory_range, MAX_QUEUED> local;
++
++        for (;;) {
++            size_t n = 0;
++            {
++                std::unique_lock<std::mutex> lock(mtx);
++                cv.wait(lock, [this]() { return stop || count > 0; });
++                if (stop) {
++                    return;
++                }
++                n = count;
++                const size_t first_chunk = std::min(count, MAX_QUEUED - head);
++                std::copy_n(ring.begin() + head, first_chunk, local.begin());
++                if (count > first_chunk) {
++                    std::copy_n(ring.begin(), count - first_chunk, local.begin() + first_chunk);
++                }
++                head  = 0;
++                count = 0;
++            }
++            llama_prefetch(llama_memory_ranges(local.begin(), local.begin() + n));
++        }
++    }
++};
++
++llama_model_qwen4exp::llama_model_qwen4exp(const struct llama_model_params & params) : llama_model_base(params) {}
++llama_model_qwen4exp::~llama_model_qwen4exp() = default;
++
+ void llama_model_qwen4exp::prefetch_next(const llama_memory_i * mem, llama_seq_id seq_id, const llama_token * tokens, int32_t n_tokens, int32_t i0) const {
+     static const bool enabled = [] {
+         const char * env = std::getenv("LLAMA_QWEN4_PLE_PREFETCH_NEXT");
+         return env == nullptr || *env == '\0' || std::atoi(env) != 0;
+     }();
++    static const bool async_enabled = [] {
++        const char * env = std::getenv("LLAMA_QWEN4_PLE_PREFETCH_ASYNC");
++        return env == nullptr || *env == '\0' || std::atoi(env) != 0;
++    }();
+ 
+     const ggml_tensor * ple = per_layer_tok_embd;
+     if (!enabled || ple == nullptr || can_prefetch.count(ple) == 0 || n_tokens <= i0 || i0 < 0) {
+@@ -1997,6 +2095,8 @@ void llama_model_qwen4exp::prefetch_next(const llama_memory_i * mem, llama_seq_i
+         return;
+     }
+ 
++    const int64_t t0 = ggml_trace_enabled() ? ggml_trace_now_ns() : 0;
++
+     const int64_t n_prev  = hparams.ple_ngram_size - 1;
+     const int64_t n_heads = hparams.ple_n_heads;
+     GGML_ASSERT(n_prev + 1 <= LLAMA_MAX_PLE_NGRAM);
+@@ -2004,34 +2104,72 @@ void llama_model_qwen4exp::prefetch_next(const llama_memory_i * mem, llama_seq_i
+     // the tokens follow the last cell of the sequence
+     const llama_pos pos0 = kv->seq_pos_max(seq_id) + 1;
+ 
+-    std::vector<int32_t> rows((size_t) (n_tokens - i0) * n_heads);
++    static constexpr size_t STACK_CAP = 64;
++    const size_t n_rows_total = (size_t) (n_tokens - i0) * (size_t) n_heads;
++    int32_t stack_rows[STACK_CAP];
++    std::vector<int32_t> heap_rows;
++    int32_t * rows = stack_rows;
++    if (n_rows_total > STACK_CAP) {
++        heap_rows.resize(n_rows_total);
++        rows = heap_rows.data();
++    }
++
+     llama_token prev[LLAMA_MAX_PLE_NGRAM];
+     for (int32_t i = i0; i < n_tokens; ++i) {
+         for (int64_t s = 1; s <= n_prev; ++s) {
+             const int64_t k = (int64_t) i - s;
+             prev[n_prev - s] = k >= 0 ? tokens[k] : kv->seq_tok_le(seq_id, pos0 + (llama_pos) k);
+         }
+-        qwen4exp_ple_rows(hparams, tokens[i], prev, rows.data() + (size_t) (i - i0) * n_heads);
++        qwen4exp_ple_rows(hparams, tokens[i], prev, rows + (size_t) (i - i0) * n_heads);
+     }
+ 
+     // the rows in the hot-row cache are not read from the table
++    size_t n_miss = n_rows_total;
+     if (ple_cache) {
+         std::lock_guard<std::mutex> lock(ple_cache->mtx);
+         size_t n = 0;
+-        for (const int32_t r : rows) {
+-            if (!ple_cache->contains_locked(r)) {
+-                rows[n++] = r;
++        for (size_t i = 0; i < n_rows_total; ++i) {
++            if (!ple_cache->contains_locked(rows[i])) {
++                rows[n++] = rows[i];
+             }
+         }
+-        rows.resize(n);
++        n_miss = n;
+     }
+ 
+-    if (ggml_trace_enabled()) {
+-        const int64_t t = ggml_trace_now_ns();
+-        ggml_trace_event("ple_prefetch_next", t, t, n_tokens - i0, (int64_t) rows.size());
++    if (n_miss > 0) {
++        if (async_enabled) {
++            if (ple->data && ple->buffer && ggml_backend_buffer_is_host(ple->buffer)) {
++                GGML_ASSERT(ggml_is_matrix(ple));
++
++                const size_t row_bytes = ggml_row_size(ple->type, ple->ne[0]);
++                const auto * base      = (const char *) ple->data;
++
++                llama_memory_range stack_ranges[STACK_CAP];
++                std::vector<llama_memory_range> heap_ranges;
++                llama_memory_range * ranges = stack_ranges;
++                if (n_miss > STACK_CAP) {
++                    heap_ranges.resize(n_miss);
++                    ranges = heap_ranges.data();
++                }
++
++                for (size_t i = 0; i < n_miss; ++i) {
++                    GGML_ASSERT(rows[i] >= 0 && rows[i] < ple->ne[1]);
++                    ranges[i] = { base + (size_t) rows[i] * ple->nb[1], row_bytes };
++                }
++
++                std::call_once(ple_prefetcher_once, [this]() {
++                    ple_prefetcher = std::make_unique<ple_prefetch_worker>();
++                });
++                ple_prefetcher->enqueue(ranges, n_miss);
++            }
++        } else {
++            llama_prefetch_rows(ple, rows, n_miss);
++        }
+     }
+ 
+-    llama_prefetch_rows(ple, rows.data(), rows.size());
++    if (ggml_trace_enabled()) {
++        ggml_trace_event("ple_prefetch_next", t0, ggml_trace_now_ns(), n_tokens - i0, (int64_t) n_miss);
++    }
+ }
+ 
+ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
+-- 
+2.50.1 (Apple Git-155)
+

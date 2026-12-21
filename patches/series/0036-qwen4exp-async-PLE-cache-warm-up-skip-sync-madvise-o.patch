@@ -1,0 +1,303 @@
+From d3faf54c0179650bbfea24d6300613bf42963434 Mon Sep 17 00:00:00 2001
+From: Juni Kim <junikimm717@gmail.com>
+Date: Sun, 20 Dec 2026 08:39:49 -0500
+Subject: [PATCH 36/42] qwen4exp : async PLE cache warm-up + skip sync madvise
+ on decode (LLAMA_QWEN4_PLE_PREFETCH_CACHE)
+
+---
+ src/models/models.h     |   7 +-
+ src/models/qwen4exp.cpp | 155 ++++++++++++++++++++++++++++++++--------
+ 2 files changed, 129 insertions(+), 33 deletions(-)
+
+diff --git a/src/models/models.h b/src/models/models.h
+index dc444dc..aeb3353 100644
+--- a/src/models/models.h
++++ b/src/models/models.h
+@@ -3240,7 +3240,8 @@ struct llama_model_qwen4exp : public llama_model_base {
+     memory_layers get_memory_layers(const llama_memory_params & params, const llama_cparams & cparams) const override;
+ 
+     // reads ahead the PLE rows of the next tokens of a lazily mapped table
+-    // (LLAMA_QWEN4_PLE_PREFETCH_NEXT=0 disables; LLAMA_QWEN4_PLE_PREFETCH_ASYNC=0 runs madvise synchronously)
++    // (LLAMA_QWEN4_PLE_PREFETCH_NEXT=0 disables; LLAMA_QWEN4_PLE_PREFETCH_ASYNC=0 runs madvise synchronously;
++    //  LLAMA_QWEN4_PLE_PREFETCH_CACHE=0 disables async ple_cache population & decode sync-madvise skip)
+     void prefetch_next(const llama_memory_i * mem, llama_seq_id seq_id, const llama_token * tokens, int32_t n_tokens, int32_t i0) const override;
+ 
+     // if false, the derived model does not use the LM head and builds its own output
+@@ -3391,8 +3392,8 @@ struct llama_model_qwen4exp : public llama_model_base {
+     mutable std::mutex                     ple_cache_mtx;
+     mutable std::shared_ptr<ple_row_cache> ple_cache;
+ 
+-    // background worker that executes madvise(MADV_WILLNEED) for prefetch_next() off the main thread;
+-    // owned here (created lazily on first async prefetch) so ~llama_model_qwen4exp() joins it before ~llama_model() unmaps the file
++    // background worker that executes madvise(MADV_WILLNEED) and populates ple_cache for prefetch_next() off the main thread;
++    // MUST remain declared after ple_cache so ~llama_model_qwen4exp() joins it before ple_cache is destroyed and before ~llama_model() unmaps the file
+     mutable std::once_flag                       ple_prefetcher_once;
+     mutable std::unique_ptr<ple_prefetch_worker> ple_prefetcher;
+ };
+diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
+index 32bc277..627a714 100644
+--- a/src/models/qwen4exp.cpp
++++ b/src/models/qwen4exp.cpp
+@@ -6,6 +6,7 @@
+ 
+ #include <algorithm>
+ #include <array>
++#include <atomic>
+ #include <cinttypes>
+ #include <condition_variable>
+ #include <cstdlib>
+@@ -1900,6 +1901,26 @@ struct llama_model_qwen4exp::ple_row_cache {
+         return touch_locked(set_index(row), row) != nullptr;
+     }
+ 
++    // insert pre-fetched raw row bytes if not already present (does not evict on hit)
++    bool insert_if_missing_locked(int32_t row, const uint8_t * src_row) {
++        const uint32_t si = set_index(row);
++        set_meta & s = sets[si];
++        for (uint32_t p = 0; p < WAYS; ++p) {
++            if (s.rows[s.order[p]] == row) {
++                return false;
++            }
++        }
++        const uint8_t victim = s.order[WAYS - 1];
++        for (uint32_t q = WAYS - 1; q > 0; --q) {
++            s.order[q] = s.order[q - 1];
++        }
++        s.order[0]     = victim;
++        s.rows[victim] = row;
++        uint8_t * dst = data.get() + ((size_t) si * WAYS + victim) * row_bytes;
++        std::memcpy(dst, src_row, row_bytes);
++        return true;
++    }
++
+     // on a miss, the row replaces the LRU of its set
+     const uint8_t * get_or_insert_locked(int32_t row, const uint8_t * base) {
+         const uint32_t si = set_index(row);
+@@ -1990,25 +2011,46 @@ static void qwen4exp_ple_rows(const llama_hparams & hparams, llama_token tok, co
+     }
+ }
+ 
+-// Persistent single-thread worker for asynchronous PLE prefetching.
+-// Only handles raw (addr, len) memory ranges via llama_prefetch(); never touches mutable PLE cache state.
+-// Owned by llama_model_qwen4exp so its destructor joins the worker before ~llama_model() unmaps the GGUF file.
++static bool qwen4exp_ple_prefetch_cache_enabled() {
++    static const bool enabled = [] {
++        const char * env = std::getenv("LLAMA_QWEN4_PLE_PREFETCH_CACHE");
++        return env == nullptr || *env == '\0' || std::atoi(env) != 0;
++    }();
++    return enabled;
++}
++
++// Persistent single-thread worker for asynchronous PLE prefetching and cache warm-up.
++// Runs llama_prefetch() (madvise) and optionally faults/copies rows into ple_row_cache outside cache->mtx so disk I/O
++// never blocks the main thread.
++// Owned by llama_model_qwen4exp (declared after ple_cache) so ~llama_model_qwen4exp() joins the worker before
++// ple_cache is destroyed and before ~llama_model() unmaps the GGUF file.
+ struct llama_model_qwen4exp::ple_prefetch_worker {
+     static constexpr size_t MAX_QUEUED = 512;
+ 
+-    std::mutex                                 mtx;
+-    std::condition_variable                    cv;
+-    std::array<llama_memory_range, MAX_QUEUED> ring = {};
+-    size_t                                     head  = 0;
+-    size_t                                     count = 0;
+-    bool                                       stop  = false;
+-    std::thread                                worker;
++    struct item {
++        llama_memory_range range;
++        int32_t            row;
++    };
++
++    std::mutex                     mtx;
++    std::condition_variable        cv;
++    std::array<item, MAX_QUEUED>   ring        = {};
++    size_t                         head        = 0;
++    size_t                         count       = 0;
++    const uint8_t *                ple_base    = nullptr;
++    size_t                         row_stride  = 0;
++    std::shared_ptr<ple_row_cache> cache;
++    bool                           fill_cache  = false;
++    std::atomic<bool>              stop_flag   { false };
++    bool                           stop        = false;
++    std::thread                    worker;
+ 
+     ple_prefetch_worker() {
+         worker = std::thread([this]() { run(); });
+     }
+ 
+     ~ple_prefetch_worker() {
++        stop_flag.store(true, std::memory_order_relaxed);
+         {
+             std::lock_guard<std::mutex> lock(mtx);
+             stop = true;
+@@ -2019,7 +2061,13 @@ struct llama_model_qwen4exp::ple_prefetch_worker {
+         }
+     }
+ 
+-    void enqueue(const llama_memory_range * ranges, size_t n) {
++    void enqueue(
++            const item *                           items,
++            size_t                                 n,
++            const uint8_t *                        base,
++            size_t                                 stride,
++            const std::shared_ptr<ple_row_cache> & cache_in,
++            bool                                   do_fill_cache) {
+         if (n == 0) {
+             return;
+         }
+@@ -2029,10 +2077,17 @@ struct llama_model_qwen4exp::ple_prefetch_worker {
+             if (stop) {
+                 return;
+             }
++            ple_base   = base;
++            row_stride = stride;
++            if (cache_in && !cache) {
++                cache = cache_in;
++            }
++            fill_cache = do_fill_cache;
++
+             wake = (count == 0);
+             if (n >= MAX_QUEUED) {
+                 // incoming batch exceeds capacity: keep only the newest tail
+-                ranges += n - MAX_QUEUED;
++                items += n - MAX_QUEUED;
+                 n = MAX_QUEUED;
+                 head  = 0;
+                 count = 0;
+@@ -2043,7 +2098,7 @@ struct llama_model_qwen4exp::ple_prefetch_worker {
+                 count -= drop;
+             }
+             for (size_t i = 0; i < n; ++i) {
+-                ring[(head + count) % MAX_QUEUED] = ranges[i];
++                ring[(head + count) % MAX_QUEUED] = items[i];
+                 ++count;
+             }
+         }
+@@ -2054,10 +2109,16 @@ struct llama_model_qwen4exp::ple_prefetch_worker {
+ 
+ private:
+     void run() {
+-        std::array<llama_memory_range, MAX_QUEUED> local;
++        std::array<item, MAX_QUEUED>               local;
++        std::array<llama_memory_range, MAX_QUEUED> local_ranges;
++        std::vector<uint8_t>                       scratch;
+ 
+         for (;;) {
+-            size_t n = 0;
++            size_t                         n            = 0;
++            const uint8_t *                base_local   = nullptr;
++            size_t                         stride_local = 0;
++            std::shared_ptr<ple_row_cache> cache_local;
++            bool                           do_fill      = false;
+             {
+                 std::unique_lock<std::mutex> lock(mtx);
+                 cv.wait(lock, [this]() { return stop || count > 0; });
+@@ -2070,10 +2131,35 @@ private:
+                 if (count > first_chunk) {
+                     std::copy_n(ring.begin(), count - first_chunk, local.begin() + first_chunk);
+                 }
+-                head  = 0;
+-                count = 0;
++                head         = 0;
++                count        = 0;
++                base_local   = ple_base;
++                stride_local = row_stride;
++                cache_local  = cache;
++                do_fill      = fill_cache;
++            }
++
++            for (size_t i = 0; i < n; ++i) {
++                local_ranges[i] = local[i].range;
++            }
++            llama_prefetch(llama_memory_ranges(local_ranges.begin(), local_ranges.begin() + n));
++
++            if (do_fill && cache_local && base_local && stride_local > 0) {
++                GGML_ASSERT(cache_local->row_bytes == stride_local);
++                if (scratch.size() < stride_local) {
++                    scratch.resize(stride_local);
++                }
++                for (size_t i = 0; i < n; ++i) {
++                    if (stop_flag.load(std::memory_order_relaxed)) {
++                        return;
++                    }
++                    const int32_t row = local[i].row;
++                    // Fault and copy the row outside cache->mtx so disk I/O never blocks the main thread.
++                    std::memcpy(scratch.data(), base_local + (size_t) row * stride_local, stride_local);
++                    std::lock_guard<std::mutex> lock(cache_local->mtx);
++                    cache_local->insert_if_missing_locked(row, scratch.data());
++                }
+             }
+-            llama_prefetch(llama_memory_ranges(local.begin(), local.begin() + n));
+         }
+     }
+ };
+@@ -2131,12 +2217,18 @@ void llama_model_qwen4exp::prefetch_next(const llama_memory_i * mem, llama_seq_i
+     }
+ 
+     // the rows in the hot-row cache are not read from the table
++    std::shared_ptr<ple_row_cache> cache;
++    {
++        std::lock_guard<std::mutex> lock(ple_cache_mtx);
++        cache = ple_cache;
++    }
++
+     size_t n_miss = n_rows_total;
+-    if (ple_cache) {
+-        std::lock_guard<std::mutex> lock(ple_cache->mtx);
++    if (cache) {
++        std::lock_guard<std::mutex> lock(cache->mtx);
+         size_t n = 0;
+         for (size_t i = 0; i < n_rows_total; ++i) {
+-            if (!ple_cache->contains_locked(rows[i])) {
++            if (!cache->contains_locked(rows[i])) {
+                 rows[n++] = rows[i];
+             }
+         }
+@@ -2151,23 +2243,25 @@ void llama_model_qwen4exp::prefetch_next(const llama_memory_i * mem, llama_seq_i
+                 const size_t row_bytes = ggml_row_size(ple->type, ple->ne[0]);
+                 const auto * base      = (const char *) ple->data;
+ 
+-                llama_memory_range stack_ranges[STACK_CAP];
+-                std::vector<llama_memory_range> heap_ranges;
+-                llama_memory_range * ranges = stack_ranges;
++                ple_prefetch_worker::item stack_items[STACK_CAP];
++                std::vector<ple_prefetch_worker::item> heap_items;
++                ple_prefetch_worker::item * items = stack_items;
+                 if (n_miss > STACK_CAP) {
+-                    heap_ranges.resize(n_miss);
+-                    ranges = heap_ranges.data();
++                    heap_items.resize(n_miss);
++                    items = heap_items.data();
+                 }
+ 
+                 for (size_t i = 0; i < n_miss; ++i) {
+                     GGML_ASSERT(rows[i] >= 0 && rows[i] < ple->ne[1]);
+-                    ranges[i] = { base + (size_t) rows[i] * ple->nb[1], row_bytes };
++                    items[i] = { { base + (size_t) rows[i] * ple->nb[1], row_bytes }, rows[i] };
+                 }
+ 
+                 std::call_once(ple_prefetcher_once, [this]() {
+                     ple_prefetcher = std::make_unique<ple_prefetch_worker>();
+                 });
+-                ple_prefetcher->enqueue(ranges, n_miss);
++                ple_prefetcher->enqueue(
++                        items, n_miss, (const uint8_t *) ple->data, ple->nb[1], cache,
++                        qwen4exp_ple_prefetch_cache_enabled());
+             }
+         } else {
+             llama_prefetch_rows(ple, rows, n_miss);
+@@ -2271,8 +2365,9 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
+     if (cache) {
+         GGML_ASSERT(cache->row_bytes == row_bytes);
+ 
+-        // prefetch only the rows that are not cached yet
+-        if (prefetch) {
++        // prefetch only the rows that are not cached yet; skip redundant sync madvise on small
++        // decode/verify batches (n_tokens <= 8) where prefetch_next() already ran asynchronously
++        if (prefetch && (!qwen4exp_ple_prefetch_cache_enabled() || n_tokens > 8)) {
+             miss_rows.clear();
+             {
+                 std::lock_guard<std::mutex> lock(cache->mtx);
+-- 
+2.50.1 (Apple Git-155)
+

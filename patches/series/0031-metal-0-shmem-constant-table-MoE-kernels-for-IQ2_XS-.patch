@@ -1,0 +1,350 @@
+From a213fb8561e2c9c67c256cf57bbb91a3fa51b375 Mon Sep 17 00:00:00 2001
+From: Juni Kim <junikimm717@gmail.com>
+Date: Sun, 20 Dec 2026 06:56:34 -0500
+Subject: [PATCH 31/31] metal : 0-shmem constant-table MoE kernels for
+ IQ2_XS/IQ2_S (GGML_METAL_MOE_CONST)
+
+Read iq2xs_grid (4 KB), ksigns_iq2xs (128 B), and iq2s_grid (8 KB) directly from
+constant/L1 cache with alignment-safe packed vector qs loads and spill-free
+nr=1 (gate_up, 80-82 GPRs) / nr=2 (down, 87-89 GPRs, 0 idle simdgroups) defaults.
+Eliminates threadgroup table copies, barriers, and shmem occupancy caps for
+IQ2_XS/IQ2_S (IQ3_XXS stays on shmem).
+
+Bit-identical output; llama-bench pp5 +2-3% across 2 interleaved rounds, stacked
+spec server A/B (bench/stack-ab) main_tg_tps 91.4 -> 91.9 (+0.5% on top of
+tracks 1+3+4). Kill switch: GGML_METAL_MOE_CONST=0.
+---
+ ggml/src/ggml-metal/ggml-metal-device.cpp |  19 +++-
+ ggml/src/ggml-metal/ggml-metal-device.h   |   3 +
+ ggml/src/ggml-metal/ggml-metal-ops.cpp    |  46 ++++++---
+ ggml/src/ggml-metal/kernels/moe.metal     | 113 +++++++++++++++++++---
+ 4 files changed, 149 insertions(+), 32 deletions(-)
+
+diff --git a/ggml/src/ggml-metal/ggml-metal-device.cpp b/ggml/src/ggml-metal/ggml-metal-device.cpp
+index 2221df9..03b24aa 100644
+--- a/ggml/src/ggml-metal/ggml-metal-device.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-device.cpp
+@@ -7,6 +7,7 @@
+ #include "ggml-impl.h"
+ 
+ #include <cassert>
++#include <cstdlib>
+ #include <memory>
+ #include <string>
+ #include <unordered_map>
+@@ -2015,8 +2016,17 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_moe_reduce(ggml_
+     return res;
+ }
+ 
++bool ggml_metal_moe_ffn_use_const(ggml_type type) {
++    static const bool enabled = []() {
++        const char * env = getenv("GGML_METAL_MOE_CONST");
++        return env == nullptr || atoi(env) != 0;
++    }();
++    // IQ3_XXS has a tiny 1.1 KB shmem table and spills with constant-memory pointers; keep it on shmem
++    return enabled && (type == GGML_TYPE_IQ2_XS || type == GGML_TYPE_IQ2_S);
++}
++
+ size_t ggml_metal_moe_ffn_tab_size(ggml_type type) {
+-    // see T::TAB in kernels/moe.metal
++    // see T::TAB in kernels/moe.metal (also used to test whether type is supported by fused MoE)
+     switch (type) {
+         case GGML_TYPE_IQ2_XS:  return 512*8 + 128;
+         case GGML_TYPE_IQ2_S:   return 1024*8;
+@@ -2039,13 +2049,16 @@ static ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_moe_ffn(
+     char base[256];
+     char name[256];
+ 
++    const bool use_const = ggml_metal_moe_ffn_use_const(type);
++
+     snprintf(base, 256, "kernel_moe_%s_%s_nr%d", kind, ggml_type_name(type), nr);
+-    snprintf(name, 256, "%s_nsg=%d", base, nsg);
++    snprintf(name, 256, "%s_nsg=%d_const=%d", base, nsg, use_const ? 1 : 0);
+ 
+     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
+     if (!res.pipeline) {
+         ggml_metal_cv_t cv = ggml_metal_cv_init();
+-        ggml_metal_cv_set_int16(cv, nsg, FC_MOE_FFN + 0);
++        ggml_metal_cv_set_int16(cv, nsg,       FC_MOE_FFN + 0);
++        ggml_metal_cv_set_bool (cv, use_const, FC_MOE_FFN + 1);
+ 
+         res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
+ 
+diff --git a/ggml/src/ggml-metal/ggml-metal-device.h b/ggml/src/ggml-metal/ggml-metal-device.h
+index aa2792a..01a70c9 100644
+--- a/ggml/src/ggml-metal/ggml-metal-device.h
++++ b/ggml/src/ggml-metal/ggml-metal-device.h
+@@ -169,6 +169,9 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_moe_reduc
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_moe_gate_up       (ggml_metal_library_t lib, enum ggml_type type, int nr, int nsg);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_moe_down          (ggml_metal_library_t lib, enum ggml_type type, int nr, int nsg);
+ 
++// fused MoE kernels (kernels/moe.metal): read IQ tables directly from constant memory (0 shmem; kill switch GGML_METAL_MOE_CONST=0)
++bool ggml_metal_moe_ffn_use_const(enum ggml_type type);
++
+ // fused MoE kernels (kernels/moe.metal): threadgroup memory of the IQ tables (0: type not supported)
+ size_t ggml_metal_moe_ffn_tab_size(enum ggml_type type);
+ 
+diff --git a/ggml/src/ggml-metal/ggml-metal-ops.cpp b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+index 257f310..bebf4fd 100644
+--- a/ggml/src/ggml-metal/ggml-metal-ops.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+@@ -3730,6 +3730,16 @@ static int ggml_metal_op_mul_mat_id_impl(ggml_metal_op_t ctx, int idx) {
+     return 1;
+ }
+ 
++// pick a valid nr in {1, 2, 4} <= nr_max that divides ne01
++static int ggml_metal_moe_ffn_pick_nr(int64_t ne01, int nr_max) {
++    for (int nr = nr_max >= 4 ? 4 : (nr_max >= 2 ? 2 : 1); nr > 1; nr /= 2) {
++        if (ne01 % nr == 0) {
++            return nr;
++        }
++    }
++    return 1;
++}
++
+ // MUL_MAT_ID (gate) + MUL_MAT_ID (up) + SWIGLU, see kernel_moe_gate_up
+ static int ggml_metal_op_moe_gate_up(ggml_metal_op_t ctx, int idx, int n_fuse) {
+     ggml_metal_library_t lib = ctx->lib;
+@@ -3743,11 +3753,15 @@ static int ggml_metal_op_moe_gate_up(ggml_metal_op_t ctx, int idx, int n_fuse) {
+     const ggml_tensor * x   = gate->src[1];
+     const ggml_tensor * ids = gate->src[2];
+ 
+-    // simdgroups per threadgroup, rows per threadgroup
+-    const int nsg = 2;
+-    const int rpt = 32;
+-
+-    const int nr = ggml_metal_moe_ffn_nr(w->ne[1], false);
++    // simdgroups per threadgroup, rows per threadgroup, rows per simdgroup
++    const bool use_const = ggml_metal_moe_ffn_use_const(w->type);
++    static const int nsg_env = getenv("GGML_METAL_MOE_GU_NSG") ? atoi(getenv("GGML_METAL_MOE_GU_NSG")) : 0;
++    static const int rpt_env = getenv("GGML_METAL_MOE_GU_RPT") ? atoi(getenv("GGML_METAL_MOE_GU_RPT")) : 0;
++    static const int nr_env  = getenv("GGML_METAL_MOE_GU_NR")  ? atoi(getenv("GGML_METAL_MOE_GU_NR"))  : 0;
++    const int nsg = nsg_env > 0 ? nsg_env : 2;
++    const int rpt = rpt_env > 0 ? rpt_env : 32;
++    const int nr  = nr_env  > 0 ? ggml_metal_moe_ffn_pick_nr(w->ne[1], nr_env)
++                                : (use_const ? 1 : ggml_metal_moe_ffn_nr(w->ne[1], false));
+ 
+     GGML_ASSERT(w->ne[1] % nr == 0);
+ 
+@@ -3768,7 +3782,7 @@ static int ggml_metal_op_moe_gate_up(ggml_metal_op_t ctx, int idx, int n_fuse) {
+         /*.nrpt =*/ std::max(rpt/nr, 1)*nr,
+     };
+ 
+-    const size_t smem = ggml_metal_moe_ffn_tab_size(w->type);
++    const size_t smem = use_const ? 0 : ggml_metal_moe_ffn_tab_size(w->type);
+ 
+     GGML_ASSERT(smem <= ggml_metal_device_get_props(ctx->dev)->max_theadgroup_memory_size);
+ 
+@@ -3805,12 +3819,18 @@ static int ggml_metal_op_moe_down(ggml_metal_op_t ctx, int idx, int n_fuse) {
+     const ggml_tensor * ids = mm->src[2];
+     const ggml_tensor * wts = mul->src[1];
+ 
+-    // simdgroups per threadgroup, rows per threadgroup: many small threadgroups (256 per token for 2048 rows) were
+-    // the fastest; all 4 simdgroups copy the grid table, 2 of them then compute the 8 rows
+-    const int nsg = 4;
+-    const int rpt = 8;
+-
+-    const int nr = ggml_metal_moe_ffn_nr(w->ne[1], true);
++    // simdgroups per threadgroup, rows per threadgroup, rows per simdgroup:
++    // with constant tables (0 shmem, IQ2_XS/IQ2_S), nr=2 gives 0 spills (87-89 GPRs) and nsg=4, rpt=8 keeps all 4
++    // simdgroups busy on 8 rows (256 TGs/token, 0 idle simdgroups).
++    const bool use_const = ggml_metal_moe_ffn_use_const(w->type);
++    static const int nsg_env = getenv("GGML_METAL_MOE_DOWN_NSG") ? atoi(getenv("GGML_METAL_MOE_DOWN_NSG")) : 0;
++    static const int rpt_env = getenv("GGML_METAL_MOE_DOWN_RPT") ? atoi(getenv("GGML_METAL_MOE_DOWN_RPT")) : 0;
++    static const int nr_env  = getenv("GGML_METAL_MOE_DOWN_NR")  ? atoi(getenv("GGML_METAL_MOE_DOWN_NR"))  : 0;
++    const int nsg = nsg_env > 0 ? nsg_env : 4;
++    const int rpt = rpt_env > 0 ? rpt_env : 8;
++    const int nr  = nr_env  > 0 ? ggml_metal_moe_ffn_pick_nr(w->ne[1], nr_env)
++                                : (use_const ? ggml_metal_moe_ffn_pick_nr(w->ne[1], 2)
++                                             : ggml_metal_moe_ffn_nr(w->ne[1], true));
+ 
+     GGML_ASSERT(w->ne[1] % nr == 0);
+ 
+@@ -3831,7 +3851,7 @@ static int ggml_metal_op_moe_down(ggml_metal_op_t ctx, int idx, int n_fuse) {
+         /*.nrpt =*/ std::max(rpt/nr, 1)*nr,
+     };
+ 
+-    const size_t smem = ggml_metal_moe_ffn_tab_size(w->type);
++    const size_t smem = use_const ? 0 : ggml_metal_moe_ffn_tab_size(w->type);
+ 
+     GGML_ASSERT(smem <= ggml_metal_device_get_props(ctx->dev)->max_theadgroup_memory_size);
+ 
+diff --git a/ggml/src/ggml-metal/kernels/moe.metal b/ggml/src/ggml-metal/kernels/moe.metal
+index ff2f99c..c600447 100644
+--- a/ggml/src/ggml-metal/kernels/moe.metal
++++ b/ggml/src/ggml-metal/kernels/moe.metal
+@@ -14,11 +14,13 @@
+ //       each simdgroup computes R output rows of one token over all of its experts; when K has fewer than 32
+ //       sub-blocks, the lanes are split into groups that take the experts in turn
+ //
+-// the IQ grids and sign tables are copied to threadgroup memory once per threadgroup (a threadgroup works on many
+-// rows, so the copy is amortized); the grid bytes are converted to halves through the exponent of 2^10, which
+-// is cheaper than the byte -> float conversions
++// by default (GGML_METAL_MOE_CONST=1) the IQ grids and sign tables are read directly from constant memory
++// (0 bytes threadgroup memory, no fill() loop or barrier, maximum threadgroup occupancy, coalesced qs loads).
++// with GGML_METAL_MOE_CONST=0, falls back to the original threadgroup-memory copy path.
+ 
+-constant short FC_moe_ffn_nsg [[function_constant(FC_MOE_FFN + 0)]];
++constant short FC_moe_ffn_nsg    [[function_constant(FC_MOE_FFN + 0)]];
++constant bool  FC_moe_ffn_const_ [[function_constant(FC_MOE_FFN + 1)]];
++constant bool  FC_moe_ffn_const  = is_function_constant_defined(FC_moe_ffn_const_) ? FC_moe_ffn_const_ : true;
+ 
+ // 4 weights from the 4 grid bytes in g with the sign bits in s (bit j set: weight j is negative), times y[0..3]
+ static inline float moe_dot4(uint g, uint s, thread const float * y) {
+@@ -73,6 +75,27 @@ struct moe_iq2_xs {
+ 
+         return db * ((0.5f + (sc & 0xf))*s1 + (0.5f + (sc >> 4))*s2) * 0.25f;
+     }
++
++    static inline float dot32_const(device const block * xb, short ib, thread const float * yl) {
++        constant const uint2 * grid = (constant const uint2 *) iq2xs_grid;
++
++        const ushort4 qv = ushort4(*(device const packed_ushort4 *) (xb->qs + 4*ib));
++
++        const uint q0  = qv[0];
++        const uint q1  = qv[1];
++        const uint q2v = qv[2];
++        const uint q3  = qv[3];
++
++        const float s1 = moe_dot8(grid[q0  & 511], ksigns_iq2xs[q0  >> 9], yl +  0)
++                       + moe_dot8(grid[q1  & 511], ksigns_iq2xs[q1  >> 9], yl +  8);
++        const float s2 = moe_dot8(grid[q2v & 511], ksigns_iq2xs[q2v >> 9], yl + 16)
++                       + moe_dot8(grid[q3  & 511], ksigns_iq2xs[q3  >> 9], yl + 24);
++
++        const uint8_t sc = xb->scales[ib];
++        const float db = xb->d;
++
++        return db * ((0.5f + (sc & 0xf))*s1 + (0.5f + (sc >> 4))*s2) * 0.25f;
++    }
+ };
+ 
+ struct moe_iq2_s {
+@@ -109,6 +132,28 @@ struct moe_iq2_s {
+ 
+         return db * ((0.5f + (sc & 0xf))*s1 + (0.5f + (sc >> 4))*s2) * 0.25f;
+     }
++
++    static inline float dot32_const(device const block * xb, short ib, thread const float * yl) {
++        constant const uint2 * grid = (constant const uint2 *) iq2s_grid;
++
++        const uchar4 qv = uchar4(*(device const packed_uchar4 *) (xb->qs + 4*ib));
++        const uchar4 sv = uchar4(*(device const packed_uchar4 *) (xb->qs + QK_K/8 + 4*ib));
++
++        const uint qh = xb->qh[ib];
++
++        const uint i0 = qv[0] | ((qh << 8) & 0x300);
++        const uint i1 = qv[1] | ((qh << 6) & 0x300);
++        const uint i2 = qv[2] | ((qh << 4) & 0x300);
++        const uint i3 = qv[3] | ((qh << 2) & 0x300);
++
++        const float s1 = moe_dot8(grid[i0], sv[0], yl +  0) + moe_dot8(grid[i1], sv[1], yl +  8);
++        const float s2 = moe_dot8(grid[i2], sv[2], yl + 16) + moe_dot8(grid[i3], sv[3], yl + 24);
++
++        const uint8_t sc = xb->scales[ib];
++        const float db = xb->d;
++
++        return db * ((0.5f + (sc & 0xf))*s1 + (0.5f + (sc >> 4))*s2) * 0.25f;
++    }
+ };
+ 
+ struct moe_iq3_xxs {
+@@ -146,6 +191,27 @@ struct moe_iq3_xxs {
+ 
+         return db * (0.5f + (aux32 >> 28)) * sum * 0.5f;
+     }
++
++    static inline float dot32_const(device const block * xb, short ib, thread const float * yl) {
++        device const uint8_t  * q3  = xb->qs + 8*ib;
++        device const uint16_t * gas = (device const uint16_t *) (xb->qs + QK_K/4) + 2*ib;
++
++        const uchar4  q3_0 = uchar4(*(device const packed_uchar4 *) (q3 + 0));
++        const uchar4  q3_1 = uchar4(*(device const packed_uchar4 *) (q3 + 4));
++        const ushort2 g2   = ushort2(*(device const packed_ushort2 *) gas);
++
++        const uint aux32 = (uint) g2[0] | ((uint) g2[1] << 16);
++
++        float sum = 0.0f;
++        sum += moe_dot8(uint2(iq3xxs_grid[q3_0[0]], iq3xxs_grid[q3_0[1]]), ksigns_iq2xs[(aux32 >>  0) & 127], yl +  0);
++        sum += moe_dot8(uint2(iq3xxs_grid[q3_0[2]], iq3xxs_grid[q3_0[3]]), ksigns_iq2xs[(aux32 >>  7) & 127], yl +  8);
++        sum += moe_dot8(uint2(iq3xxs_grid[q3_1[0]], iq3xxs_grid[q3_1[1]]), ksigns_iq2xs[(aux32 >> 14) & 127], yl + 16);
++        sum += moe_dot8(uint2(iq3xxs_grid[q3_1[2]], iq3xxs_grid[q3_1[3]]), ksigns_iq2xs[(aux32 >> 21) & 127], yl + 24);
++
++        const float db = xb->d;
++
++        return db * (0.5f + (aux32 >> 28)) * sum * 0.5f;
++    }
+ };
+ 
+ static inline void moe_load_y(thread float * yl, device const float * y) {
+@@ -178,9 +244,11 @@ kernel void kernel_moe_gate_up(
+ 
+     const short NSG = FC_moe_ffn_nsg;
+ 
+-    T::fill(shmem, tiitg, NSG*N_SIMDWIDTH);
++    if (!FC_moe_ffn_const) {
++        T::fill(shmem, tiitg, NSG*N_SIMDWIDTH);
+ 
+-    threadgroup_barrier(mem_flags::mem_threadgroup);
++        threadgroup_barrier(mem_flags::mem_threadgroup);
++    }
+ 
+     const int it = tgpig.z / args.nei0; // token
+     const int ie = tgpig.z % args.nei0; // expert slot
+@@ -218,8 +286,13 @@ kernel void kernel_moe_gate_up(
+             const short ib  = ib32 % (QK_K/32);
+ 
+             FOR_UNROLL (short r = 0; r < NR; ++r) {
+-                sg[r] += T::dot32((device const block *) (xg + (first_row + r)*args.nb01) + ibl, ib, yl, shmem);
+-                su[r] += T::dot32((device const block *) (xu + (first_row + r)*args.nb01) + ibl, ib, yl, shmem);
++                if (FC_moe_ffn_const) {
++                    sg[r] += T::dot32_const((device const block *) (xg + (first_row + r)*args.nb01) + ibl, ib, yl);
++                    su[r] += T::dot32_const((device const block *) (xu + (first_row + r)*args.nb01) + ibl, ib, yl);
++                } else {
++                    sg[r] += T::dot32((device const block *) (xg + (first_row + r)*args.nb01) + ibl, ib, yl, shmem);
++                    su[r] += T::dot32((device const block *) (xu + (first_row + r)*args.nb01) + ibl, ib, yl, shmem);
++                }
+             }
+         }
+ 
+@@ -264,9 +337,11 @@ kernel void kernel_moe_down(
+ 
+     const short NSG = FC_moe_ffn_nsg;
+ 
+-    T::fill(shmem, tiitg, NSG*N_SIMDWIDTH);
++    if (!FC_moe_ffn_const) {
++        T::fill(shmem, tiitg, NSG*N_SIMDWIDTH);
+ 
+-    threadgroup_barrier(mem_flags::mem_threadgroup);
++        threadgroup_barrier(mem_flags::mem_threadgroup);
++    }
+ 
+     const int it = tgpig.y; // token
+ 
+@@ -307,12 +382,18 @@ kernel void kernel_moe_down(
+                 const int   ibl = ib32 / (QK_K/32);
+                 const short ib  = ib32 % (QK_K/32);
+ 
+-                float sr[NR];
+-                FOR_UNROLL (short r = 0; r < NR; ++r) {
+-                    sr[r] = T::dot32((device const block *) (x + r*args.nb01) + ibl, ib, yl, shmem);
+-                }
+-                FOR_UNROLL (short r = 0; r < NR; ++r) {
+-                    s[r] += w*sr[r];
++                if (FC_moe_ffn_const) {
++                    FOR_UNROLL (short r = 0; r < NR; ++r) {
++                        s[r] += w * T::dot32_const((device const block *) (x + r*args.nb01) + ibl, ib, yl);
++                    }
++                } else {
++                    float sr[NR];
++                    FOR_UNROLL (short r = 0; r < NR; ++r) {
++                        sr[r] = T::dot32((device const block *) (x + r*args.nb01) + ibl, ib, yl, shmem);
++                    }
++                    FOR_UNROLL (short r = 0; r < NR; ++r) {
++                        s[r] += w*sr[r];
++                    }
+                 }
+             }
+         }
+-- 
+2.50.1 (Apple Git-155)
+

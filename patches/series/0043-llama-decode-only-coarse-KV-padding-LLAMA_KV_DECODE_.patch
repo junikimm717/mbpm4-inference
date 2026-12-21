@@ -1,0 +1,108 @@
+From 8211bd8933d32b56243b965a8ec03cc103634592 Mon Sep 17 00:00:00 2001
+From: Juni Kim <junikimm717@gmail.com>
+Date: Mon, 21 Dec 2026 07:23:33 -0500
+Subject: [PATCH] llama : decode-only coarse KV padding
+ (LLAMA_KV_DECODE_PAD=1024)
+
+Pad n_kv and n_kv_rows to LLAMA_KV_DECODE_PAD (default 1024, 0 to disable)
+strictly on decode/verify steps (n_tokens <= 8 && used > 256), leaving prompt
+eval (n_tokens > 8) and short contexts (<= 256) untouched at 256 so fa_mm
+K-splitting and greedy outputs stay 100% bit-identical.
+
+Eliminates repeated alloc[ctx2] KV graph reallocations during decode:
++0.9 to +1.4 tok/s on deterministic T=0 (110.7 -> 112.1) and +0.6 to +1.0
+tok/s on main_tg_tps (106.1 -> 106.7, peak 107.0) across 3 interleaved M4 Pro
+A/Bs (bench/w4-uma-ab, w4-hyg-bisect, w4-soa-ab2). Kill switch: LLAMA_KV_DECODE_PAD=0.
+---
+ src/llama-kv-cache.cpp | 32 +++++++++++++++++++++++++++-----
+ src/llama-kv-cache.h   |  2 +-
+ 2 files changed, 28 insertions(+), 6 deletions(-)
+
+diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
+index 27ab148..14baade 100644
+--- a/src/llama-kv-cache.cpp
++++ b/src/llama-kv-cache.cpp
+@@ -1313,17 +1313,37 @@ uint32_t llama_kv_cache::get_stream(llama_seq_id seq_id) const {
+     return seq_to_stream[seq_id];
+ }
+ 
+-uint32_t llama_kv_cache::get_n_kv(const slot_info & sinfo) const {
++static uint32_t llama_kv_decode_pad() {
++    static const uint32_t pad = []() -> uint32_t {
++        const char * val = getenv("LLAMA_KV_DECODE_PAD");
++        if (!val || !*val) {
++            return 1024u;
++        }
++        const int p = atoi(val);
++        if (p <= 0) {
++            return 0u;
++        }
++        return (uint32_t) GGML_PAD((uint32_t) p, 256u);
++    }();
++    return pad;
++}
++
++uint32_t llama_kv_cache::get_n_kv(const slot_info & sinfo, uint32_t n_tokens) const {
+     uint32_t result = 0;
+ 
+     // pad the n_kv value so that the graph remains constant across batches and can be reused
+     // note: this also helps some backends with performance (f.ex https://github.com/ggml-org/llama.cpp/pull/16812#issuecomment-3455112220)
+-    const uint32_t n_pad = 256;
++    // Decode-only coarse padding (LLAMA_KV_DECODE_PAD, default 1024): NEVER pad during prompt eval
++    // (n_tokens > 8) or short contexts (used <= 256) so prompt fa_mm K-splitting stays 100% bit-identical.
++    const uint32_t n_pad_base   = 256;
++    const uint32_t n_pad_decode = (n_tokens > 0 && n_tokens <= 8) ? llama_kv_decode_pad() : 0;
+ 
+     for (uint32_t s = 0; s < sinfo.n_stream(); ++s) {
+         const auto & cells = v_cells[sinfo.strm[s]];
++        const uint32_t used  = cells.used_max_p1();
++        const uint32_t n_pad = (n_pad_decode > n_pad_base && used > n_pad_base) ? n_pad_decode : n_pad_base;
+ 
+-        result = std::max(std::min(cells.size(), std::max(n_pad, GGML_PAD(cells.used_max_p1(), n_pad))), result);
++        result = std::max(std::min(cells.size(), std::max(n_pad, GGML_PAD(used, n_pad))), result);
+     }
+ 
+     return result;
+@@ -1401,7 +1421,8 @@ uint32_t llama_kv_cache::get_n_kv_rows(const llama_ubatch & ubatch) const {
+ 
+     const auto & cells = v_cells[0];
+ 
+-    const uint32_t n_pad_cur = 256;
++    const uint32_t n_pad_base   = 256;
++    const uint32_t n_pad_decode = (ubatch.n_tokens > 0 && ubatch.n_tokens <= 8) ? llama_kv_decode_pad() : 0;
+ 
+     uint32_t n_max = 0;
+ 
+@@ -1419,6 +1440,7 @@ uint32_t llama_kv_cache::get_n_kv_rows(const llama_ubatch & ubatch) const {
+ 
+     // pad like n_kv so that the graph can be reused
+     // never 0, it means that kv_rows are not used (f.ex. the sequences have no cells yet in a cache that shares the cells of another one)
++    const uint32_t n_pad_cur = (n_pad_decode > n_pad_base && n_max > n_pad_base) ? n_pad_decode : n_pad_base;
+     return std::min(std::max(n_pad_cur, GGML_PAD(n_max, n_pad_cur)), get_size());
+ }
+ 
+@@ -3202,7 +3224,7 @@ bool llama_kv_cache_context::apply() {
+     }
+ 
+     kv->apply_ubatch(sinfos[i_cur], ubatches[i_cur]);
+-    n_kv      = kv->get_n_kv(sinfos[i_cur]);
++    n_kv      = kv->get_n_kv(sinfos[i_cur], ubatches[i_cur].n_tokens);
+     n_kv_rows = kv->get_n_kv_rows(ubatches[i_cur]);
+ 
+     return true;
+diff --git a/src/llama-kv-cache.h b/src/llama-kv-cache.h
+index d062ebb..74770d6 100644
+--- a/src/llama-kv-cache.h
++++ b/src/llama-kv-cache.h
+@@ -192,7 +192,7 @@ public:
+     // graph_build API
+     //
+ 
+-    uint32_t get_n_kv(const slot_info & sinfo) const;
++    uint32_t get_n_kv(const slot_info & sinfo, uint32_t n_tokens = 0) const;
+ 
+     // attention over the cells of each sequence of the ubatch instead of the whole cache (see ggml_flash_attn_ext_rows)
+     // the ubatch splits into n_slices groups of tokens with one sequence each
+-- 
+2.50.1 (Apple Git-155)
+

@@ -1,0 +1,503 @@
+From d0719b98a754d2ff0373f7cce5a37e681bcab262 Mon Sep 17 00:00:00 2001
+From: Juni Kim <junikimm717@gmail.com>
+Date: Sun, 20 Dec 2026 06:39:22 -0500
+Subject: [PATCH 30/31] metal : specialized half8x8 MMA kernel for Q6_K +
+ tunable MMA tiling
+
+---
+ ggml/src/ggml-metal/ggml-metal-common.cpp    |  16 +-
+ ggml/src/ggml-metal/ggml-metal-common.h      |   4 +-
+ ggml/src/ggml-metal/ggml-metal-device.cpp    |  40 ++-
+ ggml/src/ggml-metal/kernels/mul_mv_mma.metal | 347 ++++++++++++++++++-
+ 4 files changed, 395 insertions(+), 12 deletions(-)
+
+diff --git a/ggml/src/ggml-metal/ggml-metal-common.cpp b/ggml/src/ggml-metal/ggml-metal-common.cpp
+index 9be2e15..05cd293 100644
+--- a/ggml/src/ggml-metal/ggml-metal-common.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-common.cpp
+@@ -63,11 +63,25 @@ static constexpr int64_t GGML_METAL_MMA_TILE_ROWS = 8;
+ // weights per K step of the q5_K and generic few-row MMA kernels
+ static constexpr int64_t GGML_METAL_MMA_K_CHUNK = 64;
+ 
++static bool ggml_metal_no_q6k_mma_spec() {
++    static const bool disabled = [] {
++        const char * e = getenv("GGML_METAL_NO_Q6K_MMA_SPEC");
++        return e != nullptr && atoi(e) != 0;
++    }();
++    return disabled;
++}
++
+ enum ggml_metal_mma_kind ggml_metal_mul_mv_mma_kind(enum ggml_type type, int rt) {
+     if (type == GGML_TYPE_Q4_0 || (type == GGML_TYPE_Q8_0 && rt == 1) || type == GGML_TYPE_F8_E4M3) {
+         return GGML_METAL_MMA_KIND_BLK;
+     }
+-    return type == GGML_TYPE_Q5_K ? GGML_METAL_MMA_KIND_Q5_K : GGML_METAL_MMA_KIND_GEN;
++    if (type == GGML_TYPE_Q5_K) {
++        return GGML_METAL_MMA_KIND_Q5_K;
++    }
++    if (type == GGML_TYPE_Q6_K && !ggml_metal_no_q6k_mma_spec()) {
++        return GGML_METAL_MMA_KIND_Q6_K;
++    }
++    return GGML_METAL_MMA_KIND_GEN;
+ }
+ 
+ int ggml_metal_mul_mv_mma_rt(const struct ggml_tensor * op) {
+diff --git a/ggml/src/ggml-metal/ggml-metal-common.h b/ggml/src/ggml-metal/ggml-metal-common.h
+index 8a98d0c..7e29be3 100644
+--- a/ggml/src/ggml-metal/ggml-metal-common.h
++++ b/ggml/src/ggml-metal/ggml-metal-common.h
+@@ -59,8 +59,8 @@ bool ggml_metal_op_mul_mat_use_mma    (const struct ggml_tensor * op);
+ bool ggml_metal_op_mul_mat_may_use_mma(const struct ggml_tensor * op); // graph structure only
+ bool ggml_metal_op_mul_mat_use_q1_lut (const struct ggml_tensor * op);
+ 
+-// the few-row MMA kernel for a src0 type and rt src1 tiles: per 32-weight block (q4_0, q8_0 with one tile), q5_K, or the generic 64-weight chunk kernel
+-enum ggml_metal_mma_kind { GGML_METAL_MMA_KIND_BLK, GGML_METAL_MMA_KIND_Q5_K, GGML_METAL_MMA_KIND_GEN };
++// the few-row MMA kernel for a src0 type and rt src1 tiles: per 32-weight block (q4_0, q8_0 with one tile), q5_K, q6_K, or the generic 64-weight chunk kernel
++enum ggml_metal_mma_kind { GGML_METAL_MMA_KIND_BLK, GGML_METAL_MMA_KIND_Q5_K, GGML_METAL_MMA_KIND_Q6_K, GGML_METAL_MMA_KIND_GEN };
+ enum ggml_metal_mma_kind ggml_metal_mul_mv_mma_kind(enum ggml_type type, int rt);
+ 
+ // the src1 tiles of the few-row MMA kernels for mat-mul op: one 8-row tile, or two above 8 rows
+diff --git a/ggml/src/ggml-metal/ggml-metal-device.cpp b/ggml/src/ggml-metal/ggml-metal-device.cpp
+index 6a2fb4f..2221df9 100644
+--- a/ggml/src/ggml-metal/ggml-metal-device.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-device.cpp
+@@ -972,9 +972,31 @@ static size_t ggml_metal_mul_mv_mma_smem(int nsg, int nt, int rt, bool lut256) {
+     return (size_t) nsg*nt*rt*tile_bytes + (lut256 ? 256*sizeof(uint16_t) : 0);
+ }
+ 
++static int ggml_metal_env_pow2(const char * name, int def, int min_v, int max_v) {
++    const char * e = getenv(name);
++    if (!e || !*e) {
++        return def;
++    }
++    const int v = atoi(e);
++    if (v < min_v || v > max_v || (v & (v - 1)) != 0) {
++        return def;
++    }
++    return v;
++}
++
+ // fewer src0 rows need more simdgroups per threadgroup (a finer K split) to fill the GPU.
+ // the tiles become narrower when the K-slice reduction buffer is too large or when too few threadgroups fill the GPU.
+ static ggml_metal_mma_tiling ggml_metal_op_mul_mat_mma_tiling(const ggml_tensor * op) {
++    static const int nsg_few  = ggml_metal_env_pow2("GGML_METAL_MMA_NSG_FEW",  GGML_METAL_MMA_NSG_FEW_ROWS,  1, 32);
++    static const int nsg_mid  = ggml_metal_env_pow2("GGML_METAL_MMA_NSG_MID",  GGML_METAL_MMA_NSG_MID_ROWS,  1, 32);
++    static const int nsg_many = ggml_metal_env_pow2("GGML_METAL_MMA_NSG_MANY", GGML_METAL_MMA_NSG_MANY_ROWS, 1, 32);
++    static const int nt_max   = ggml_metal_env_pow2("GGML_METAL_MMA_NT_MAX",   GGML_METAL_MMA_NT_MAX,        1, GGML_METAL_MMA_NT_MAX);
++    static const int64_t min_tg = [] {
++        const char * e = getenv("GGML_METAL_MMA_MIN_TG");
++        const int v = (e && *e) ? atoi(e) : 0;
++        return v > 0 ? (int64_t) v : GGML_METAL_MIN_THREADGROUPS;
++    }();
++
+     const ggml_type type = op->src[0]->type;
+     const int64_t   ne00 = op->src[0]->ne[0];
+     const int64_t   ne01 = op->src[0]->ne[1];
+@@ -984,17 +1006,17 @@ static ggml_metal_mma_tiling ggml_metal_op_mul_mat_mma_tiling(const ggml_tensor
+ 
+     const int64_t n_steps = ne00/ggml_metal_mul_mv_mma_k_step(type, res.rt);
+ 
+-    int nsg = GGML_METAL_MMA_NSG_MANY_ROWS;
++    int nsg = nsg_many;
+     if (ne01 <= GGML_METAL_MMA_FEW_ROWS) {
+-        nsg = GGML_METAL_MMA_NSG_FEW_ROWS;
++        nsg = nsg_few;
+     } else if (ne01 <= GGML_METAL_MMA_MANY_ROWS) {
+-        nsg = GGML_METAL_MMA_NSG_MID_ROWS;
++        nsg = nsg_mid;
+     }
+     res.nsg = ggml_metal_halve_to_limit(nsg, n_steps);
+ 
+     const int64_t nt_smem   = GGML_METAL_MMA_SMEM_MAX/(int64_t) ggml_metal_mul_mv_mma_smem(res.nsg, 1, res.rt, op->src[0]->type == GGML_TYPE_F8_E4M3);
+-    const int64_t nt_rows   = ne01/(GGML_METAL_MIN_THREADGROUPS*GGML_METAL_MMA_TILE);
+-    res.nt = ggml_metal_halve_to_limit(GGML_METAL_MMA_NT_MAX, std::min(nt_smem, nt_rows));
++    const int64_t nt_rows   = ne01/(min_tg*GGML_METAL_MMA_TILE);
++    res.nt = ggml_metal_halve_to_limit(nt_max, std::min(nt_smem, nt_rows));
+ 
+     return res;
+ }
+@@ -1024,10 +1046,14 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_mma(ggml_
+ 
+     GGML_ASSERT(ne12 <= INT16_MAX && r2 <= INT16_MAX && r3 <= INT16_MAX);
+ 
++    const ggml_metal_mma_kind kind = ggml_metal_mul_mv_mma_kind(tsrc0, rt);
++
+     // the specialized kernels unroll over a compile-time row length
+-    const int ne00 = ggml_metal_mul_mv_mma_kind(tsrc0, rt) != GGML_METAL_MMA_KIND_GEN ? op->src[0]->ne[0] : 0;
++    const int ne00 = kind != GGML_METAL_MMA_KIND_GEN ? op->src[0]->ne[0] : 0;
++
++    const char * tname0 = (tsrc0 == GGML_TYPE_Q6_K && kind == GGML_METAL_MMA_KIND_GEN) ? "q6_K_gen" : ggml_type_name(tsrc0);
+ 
+-    snprintf(base, 256, "kernel_mul_mv_mma_%s_%s_nt%d_rt%d", ggml_type_name(tsrc0), ggml_type_name(tsrc1), nt, rt);
++    snprintf(base, 256, "kernel_mul_mv_mma_%s_%s_nt%d_rt%d", tname0, ggml_type_name(tsrc1), nt, rt);
+     snprintf(name, 256, "%s_nsg=%d_ne12=%d_r2=%d_r3=%d_ne00=%d_add=%d", base, nsg, ne12, r2, r3, ne00, add);
+ 
+     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
+diff --git a/ggml/src/ggml-metal/kernels/mul_mv_mma.metal b/ggml/src/ggml-metal/kernels/mul_mv_mma.metal
+index 623de66..871cc6e 100644
+--- a/ggml/src/ggml-metal/kernels/mul_mv_mma.metal
++++ b/ggml/src/ggml-metal/kernels/mul_mv_mma.metal
+@@ -649,6 +649,349 @@ template [[host_name("kernel_mul_mv_mma_q5_K_f32_nt1_rt2")]] kernel mul_mv_mma_t
+ template [[host_name("kernel_mul_mv_mma_q5_K_f32_nt2_rt2")]] kernel mul_mv_mma_t kernel_mul_mv_mma_q5_K_f32<2, 2>;
+ template [[host_name("kernel_mul_mv_mma_q5_K_f32_nt4_rt2")]] kernel mul_mv_mma_t kernel_mul_mv_mma_q5_K_f32<4, 2>;
+ 
++// few-row mat-mat for q6_K: each 64-weight K-step ip = 4*ib + 2*h + p reads one 16-byte slice of q1, q2, qh
++// (4 sub-blocks of 16 weights at offsets +0, +32, +64, +96 inside half h of block ib), so every byte of ql and qh
++// is read once per superblock. Each 16-weight sub-block shares one int8 scale and maps to 2 half8x8 MMA steps
++// (even bytes -> s=0, odd bytes -> s=1), with B lane fm holding float2 at 2*fm.
++struct mul_mv_mma_q6_K_a {
++    uint  q1;
++    uint  q2;
++    uint  qh;
++    char4 sc;
++    half  d;
++};
++
++inline mul_mv_mma_q6_K_a load_q6_K_mma_a_one(
++        device const block_q6_K * x,
++        uint ib, short q1_off, short qh_off, short sc_off, short sc_sh) {
++    device const block_q6_K * xb = x + ib;
++    device const ushort * p_q1 = (device const ushort *) (xb->ql + q1_off);
++    device const ushort * p_q2 = (device const ushort *) (xb->ql + q1_off + 32);
++    device const ushort * p_qh = (device const ushort *) (xb->qh + qh_off);
++    device const ushort * p_sc = (device const ushort *) (xb->scales + sc_off);
++
++    mul_mv_mma_q6_K_a a;
++    a.q1 = as_type<uint>(ushort2(p_q1[0], p_q1[1]));
++    a.q2 = as_type<uint>(ushort2(p_q2[0], p_q2[1]));
++    a.qh = as_type<uint>(ushort2(p_qh[0], p_qh[1]));
++
++    const uint s01 = as_type<uint>(ushort2(p_sc[0], p_sc[1])) >> sc_sh;
++    const uint s23 = as_type<uint>(ushort2(p_sc[2], p_sc[3])) >> sc_sh;
++    a.sc = char4((int8_t) s01, (int8_t) (s01 >> 16), (int8_t) s23, (int8_t) (s23 >> 16));
++    a.d  = xb->d;
++    return a;
++}
++
++inline void mul_mv_mma_q6_K_frag_q(uint q, uint qh, short c, thread half2 & f0, thread half2 & f1) {
++    constexpr uint f16_1024_x2 = 0x64006400u;
++    constexpr half q6_bias     = mma_f16_1024 + 32.0h;
++
++    uint u0, u1;
++    if (c == 0) {
++        u0 = (q         & 0x000F000Fu) | ((qh & 0x00030003u) << 4);
++        u1 = ((q >> 8)  & 0x000F000Fu) | ((qh >> 4) & 0x00300030u);
++    } else if (c == 1) {
++        u0 = (q         & 0x000F000Fu) | ((qh & 0x000C000Cu) << 2);
++        u1 = ((q >> 8)  & 0x000F000Fu) | ((qh >> 6) & 0x00300030u);
++    } else if (c == 2) {
++        u0 = ((q >> 4)  & 0x000F000Fu) | ( qh       & 0x00300030u);
++        u1 = ((q >> 12) & 0x000F000Fu) | ((qh >> 8) & 0x00300030u);
++    } else {
++        u0 = ((q >> 4)  & 0x000F000Fu) | ((qh >> 2)  & 0x00300030u);
++        u1 = ((q >> 12) & 0x000F000Fu) | ((qh >> 10) & 0x00300030u);
++    }
++
++    f0 = as_type<half2>(u0 | f16_1024_x2) - q6_bias;
++    f1 = as_type<half2>(u1 | f16_1024_x2) - q6_bias;
++}
++
++inline void mul_mv_mma_q6_K_frag(thread const mul_mv_mma_q6_K_a & a, short c, thread half2 & f0, thread half2 & f1) {
++    mul_mv_mma_q6_K_frag_q((c & 1) == 0 ? a.q1 : a.q2, a.qh, c, f0, f1);
++}
++
++template<short RT>
++inline void mul_mv_mma_q6_K_tile(
++        thread const mul_mv_mma_q6_K_a & a,
++        device const float2 * const y[RT][2],
++        uint y_base,
++        thread const float2 (*ys)[2][4],
++        thread float (&acc)[RT][2]) {
++    const float d = (float) a.d;
++
++    FOR_UNROLL (short c = 0; c < 4; ++c) {
++        half2 f0, f1;
++        mul_mv_mma_q6_K_frag(a, c, f0, f1);
++
++        simdgroup_half8x8 ma0, ma1;
++        ma0.thread_elements()[0] = f0.x;
++        ma0.thread_elements()[1] = f0.y;
++        ma1.thread_elements()[0] = f1.x;
++        ma1.thread_elements()[1] = f1.y;
++
++        const float dsc = d * (float) a.sc[c];
++
++        FOR_UNROLL (short rt = 0; rt < RT; ++rt) {
++            const float2 v0 = RT == 1 ? ys[rt][0][c] : y[rt][0][y_base + c*16];
++            const float2 v1 = RT == 1 ? ys[rt][1][c] : y[rt][1][y_base + c*16];
++
++            simdgroup_float8x8 mb0, mb1;
++            mb0.thread_elements()[0] = v0.x;
++            mb0.thread_elements()[1] = v1.x;
++            mb1.thread_elements()[0] = v0.y;
++            mb1.thread_elements()[1] = v1.y;
++
++            simdgroup_float8x8 mp = make_filled_simdgroup_matrix<float, 8>(0.0f);
++            simdgroup_multiply_accumulate(mp, ma0, mb0, mp);
++            simdgroup_multiply_accumulate(mp, ma1, mb1, mp);
++
++            acc[rt][0] = fma(dsc, mp.thread_elements()[0], acc[rt][0]);
++            acc[rt][1] = fma(dsc, mp.thread_elements()[1], acc[rt][1]);
++        }
++    }
++}
++
++template<short NT, short RT>
++kernel void kernel_mul_mv_mma_q6_K_f32(
++        constant ggml_metal_kargs_mul_mv_ext & args,
++        device const char * src0,
++        device const char * src1,
++        device       char * dst,
++        device const char * src2,
++        threadgroup  char * shmem [[threadgroup(0)]],
++        uint3  tgpig[[threadgroup_position_in_grid]],
++        ushort tiisg[[thread_index_in_simdgroup]],
++        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
++    const short NSG = FC_mul_mv_mma_nsg;
++
++    const mul_mv_mma_tile tile = mul_mv_mma_tile_init<NT, RT>(args, tgpig, tiisg);
++
++    device const block_q6_K * x[NT];
++    FOR_UNROLL (short t = 0; t < NT; ++t) {
++        x[t] = (device const block_q6_K *) mul_mv_mma_src0_row(tile, args, src0, t);
++    }
++
++    // B lane k = fm holds contiguous float2 (2*fm, 2*fm + 1) of each 16-weight sub-block
++    device const float2 * y[RT][2];
++    FOR_UNROLL (short rt = 0; rt < RT; ++rt) {
++        FOR_UNROLL (short e = 0; e < 2; ++e) {
++            y[rt][e] = (device const float2 *) (mul_mv_mma_src1_row(tile, args, src1, rt, e) + 2*tile.fm);
++        }
++    }
++
++    float acc[RT][NT][2] = {};
++
++    const uint np = (uint) FC_mul_mv_mma_ne00 >> 6;
++    const uint nb = np >> 2;
++
++    if (NSG >= 4) {
++        // NSG is a multiple of 4: h and p are loop-invariant per simdgroup
++        const short h      = (sgitg >> 1) & 1;
++        const short p      = sgitg & 1;
++        const short q1_off = 64*h + 16*p + 2*tile.fn;
++        const short qh_off = 32*h + 16*p + 2*tile.fn;
++        const short sc_off =  8*h;
++        const short sc_sh  =  8*p;
++        const uint  y_off  = (uint) (h*64 + p*8);
++        const uint  ib_stp = (uint) NSG >> 2;
++
++        if (NT < 4 && RT == 1 && nb > ib_stp) {
++            device const float2 * y_h[RT][2];
++            FOR_UNROLL (short e = 0; e < 2; ++e) {
++                y_h[0][e] = y[0][e] + y_off;
++            }
++
++            // 1-tile rolling software pipeline: hides cross-iteration DRAM latency with O(1) prefetch regs
++            const uint ib0 = min((uint) (sgitg >> 2), nb - 1);
++            mul_mv_mma_q6_K_a next_a = load_q6_K_mma_a_one(x[0], ib0, q1_off, qh_off, sc_off, sc_sh);
++
++            for (uint ib = sgitg >> 2; ib < nb; ib += ib_stp) {
++                const uint ibn    = min(ib + ib_stp, nb - 1);
++                const uint y_base = ib << 7;
++
++                float2 ys[RT][2][4];
++                FOR_UNROLL (short e = 0; e < 2; ++e) {
++                    FOR_UNROLL (short c = 0; c < 4; ++c) {
++                        ys[0][e][c] = y_h[0][e][y_base + c*16];
++                    }
++                }
++
++                FOR_UNROLL (short t = 0; t < NT; ++t) {
++                    const mul_mv_mma_q6_K_a ac = next_a;
++                    const uint  next_ib = (t + 1 < NT) ? ib : ibn;
++                    const short next_t  = (t + 1 < NT) ? (t + 1) : 0;
++                    next_a = load_q6_K_mma_a_one(x[next_t], next_ib, q1_off, qh_off, sc_off, sc_sh);
++
++                    float acc_t[RT][2];
++                    acc_t[0][0] = acc[0][t][0];
++                    acc_t[0][1] = acc[0][t][1];
++                    mul_mv_mma_q6_K_tile<RT>(ac, y_h, y_base, ys, acc_t);
++                    acc[0][t][0] = acc_t[0][0];
++                    acc[0][t][1] = acc_t[0][1];
++                }
++            }
++        } else {
++            // Wide tiles (NT=4 or RT=2) or single-iteration K: split q1 (c=0,2) and q2 (c=1,3)
++            // so q1 registers are freed before q2 loads, minimizing peak GPR pressure
++            for (uint ib = sgitg >> 2; ib < nb; ib += ib_stp) {
++                uint  q1_v[NT], qh_v[NT];
++                char4 sc_v[NT];
++                half  d_v[NT];
++                FOR_UNROLL (short t = 0; t < NT; ++t) {
++                    device const block_q6_K * xb = x[t] + ib;
++                    device const ushort * p_q1 = (device const ushort *) (xb->ql + q1_off);
++                    device const ushort * p_qh = (device const ushort *) (xb->qh + qh_off);
++                    device const ushort * p_sc = (device const ushort *) (xb->scales + sc_off);
++
++                    q1_v[t] = as_type<uint>(ushort2(p_q1[0], p_q1[1]));
++                    qh_v[t] = as_type<uint>(ushort2(p_qh[0], p_qh[1]));
++                    const uint s01 = as_type<uint>(ushort2(p_sc[0], p_sc[1])) >> sc_sh;
++                    const uint s23 = as_type<uint>(ushort2(p_sc[2], p_sc[3])) >> sc_sh;
++                    sc_v[t] = char4((int8_t) s01, (int8_t) (s01 >> 16), (int8_t) s23, (int8_t) (s23 >> 16));
++                    d_v[t]  = xb->d;
++                }
++
++                const uint y_base = (ib << 7) + y_off;
++
++                FOR_UNROLL (short k = 0; k < 2; ++k) {
++                    const short c = k * 2;
++                    simdgroup_float8x8 mb[RT][2];
++                    FOR_UNROLL (short rt = 0; rt < RT; ++rt) {
++                        const float2 v0 = y[rt][0][y_base + c*16];
++                        const float2 v1 = y[rt][1][y_base + c*16];
++                        mb[rt][0].thread_elements()[0] = v0.x;
++                        mb[rt][0].thread_elements()[1] = v1.x;
++                        mb[rt][1].thread_elements()[0] = v0.y;
++                        mb[rt][1].thread_elements()[1] = v1.y;
++                    }
++
++                    FOR_UNROLL (short t = 0; t < NT; ++t) {
++                        half2 f0, f1;
++                        mul_mv_mma_q6_K_frag_q(q1_v[t], qh_v[t], c, f0, f1);
++
++                        simdgroup_half8x8 ma0, ma1;
++                        ma0.thread_elements()[0] = f0.x;
++                        ma0.thread_elements()[1] = f0.y;
++                        ma1.thread_elements()[0] = f1.x;
++                        ma1.thread_elements()[1] = f1.y;
++
++                        const float dsc = (float) d_v[t] * (float) sc_v[t][c];
++
++                        FOR_UNROLL (short rt = 0; rt < RT; ++rt) {
++                            simdgroup_float8x8 mp = make_filled_simdgroup_matrix<float, 8>(0.0f);
++                            simdgroup_multiply_accumulate(mp, ma0, mb[rt][0], mp);
++                            simdgroup_multiply_accumulate(mp, ma1, mb[rt][1], mp);
++
++                            acc[rt][t][0] = fma(dsc, mp.thread_elements()[0], acc[rt][t][0]);
++                            acc[rt][t][1] = fma(dsc, mp.thread_elements()[1], acc[rt][t][1]);
++                        }
++                    }
++                }
++
++                uint q2_v[NT];
++                FOR_UNROLL (short t = 0; t < NT; ++t) {
++                    device const block_q6_K * xb = x[t] + ib;
++                    device const ushort * p_q2 = (device const ushort *) (xb->ql + q1_off + 32);
++                    q2_v[t] = as_type<uint>(ushort2(p_q2[0], p_q2[1]));
++                }
++
++                FOR_UNROLL (short k = 0; k < 2; ++k) {
++                    const short c = k * 2 + 1;
++                    simdgroup_float8x8 mb[RT][2];
++                    FOR_UNROLL (short rt = 0; rt < RT; ++rt) {
++                        const float2 v0 = y[rt][0][y_base + c*16];
++                        const float2 v1 = y[rt][1][y_base + c*16];
++                        mb[rt][0].thread_elements()[0] = v0.x;
++                        mb[rt][0].thread_elements()[1] = v1.x;
++                        mb[rt][1].thread_elements()[0] = v0.y;
++                        mb[rt][1].thread_elements()[1] = v1.y;
++                    }
++
++                    FOR_UNROLL (short t = 0; t < NT; ++t) {
++                        half2 f0, f1;
++                        mul_mv_mma_q6_K_frag_q(q2_v[t], qh_v[t], c, f0, f1);
++
++                        simdgroup_half8x8 ma0, ma1;
++                        ma0.thread_elements()[0] = f0.x;
++                        ma0.thread_elements()[1] = f0.y;
++                        ma1.thread_elements()[0] = f1.x;
++                        ma1.thread_elements()[1] = f1.y;
++
++                        const float dsc = (float) d_v[t] * (float) sc_v[t][c];
++
++                        FOR_UNROLL (short rt = 0; rt < RT; ++rt) {
++                            simdgroup_float8x8 mp = make_filled_simdgroup_matrix<float, 8>(0.0f);
++                            simdgroup_multiply_accumulate(mp, ma0, mb[rt][0], mp);
++                            simdgroup_multiply_accumulate(mp, ma1, mb[rt][1], mp);
++
++                            acc[rt][t][0] = fma(dsc, mp.thread_elements()[0], acc[rt][t][0]);
++                            acc[rt][t][1] = fma(dsc, mp.thread_elements()[1], acc[rt][t][1]);
++                        }
++                    }
++                }
++            }
++        }
++    } else {
++        for (uint ip = sgitg; ip < np; ip += (uint) NSG) {
++            const short h      = (ip >> 1) & 1;
++            const short p      = ip & 1;
++            const short q1_off = 64*h + 16*p + 2*tile.fn;
++            const short qh_off = 32*h + 16*p + 2*tile.fn;
++            const short sc_off =  8*h;
++            const short sc_sh  =  8*p;
++
++            mul_mv_mma_q6_K_a ac[NT];
++            FOR_UNROLL (short t = 0; t < NT; ++t) {
++                ac[t] = load_q6_K_mma_a_one(x[t], ip >> 2, q1_off, qh_off, sc_off, sc_sh);
++            }
++
++            const uint y_base = ((ip >> 1) << 6) + ((ip & 1) << 3);
++
++            FOR_UNROLL (short c = 0; c < 4; ++c) {
++                simdgroup_float8x8 mb[RT][2];
++                FOR_UNROLL (short rt = 0; rt < RT; ++rt) {
++                    const float2 v0 = y[rt][0][y_base + c*16];
++                    const float2 v1 = y[rt][1][y_base + c*16];
++                    mb[rt][0].thread_elements()[0] = v0.x;
++                    mb[rt][0].thread_elements()[1] = v1.x;
++                    mb[rt][1].thread_elements()[0] = v0.y;
++                    mb[rt][1].thread_elements()[1] = v1.y;
++                }
++
++                FOR_UNROLL (short t = 0; t < NT; ++t) {
++                    half2 f0, f1;
++                    mul_mv_mma_q6_K_frag(ac[t], c, f0, f1);
++
++                    simdgroup_half8x8 ma0, ma1;
++                    ma0.thread_elements()[0] = f0.x;
++                    ma0.thread_elements()[1] = f0.y;
++                    ma1.thread_elements()[0] = f1.x;
++                    ma1.thread_elements()[1] = f1.y;
++
++                    const float dsc = (float) ac[t].d * (float) ac[t].sc[c];
++
++                    FOR_UNROLL (short rt = 0; rt < RT; ++rt) {
++                        simdgroup_float8x8 mp = make_filled_simdgroup_matrix<float, 8>(0.0f);
++                        simdgroup_multiply_accumulate(mp, ma0, mb[rt][0], mp);
++                        simdgroup_multiply_accumulate(mp, ma1, mb[rt][1], mp);
++
++                        acc[rt][t][0] = fma(dsc, mp.thread_elements()[0], acc[rt][t][0]);
++                        acc[rt][t][1] = fma(dsc, mp.thread_elements()[1], acc[rt][t][1]);
++                    }
++                }
++            }
++        }
++    }
++
++    mul_mv_mma_store<NT, RT>(acc, args, src2, dst, shmem, tile, tiisg, sgitg);
++}
++
++template [[host_name("kernel_mul_mv_mma_q6_K_f32_nt1_rt1")]] kernel mul_mv_mma_t kernel_mul_mv_mma_q6_K_f32<1, 1>;
++template [[host_name("kernel_mul_mv_mma_q6_K_f32_nt2_rt1")]] kernel mul_mv_mma_t kernel_mul_mv_mma_q6_K_f32<2, 1>;
++template [[host_name("kernel_mul_mv_mma_q6_K_f32_nt4_rt1")]] kernel mul_mv_mma_t kernel_mul_mv_mma_q6_K_f32<4, 1>;
++template [[host_name("kernel_mul_mv_mma_q6_K_f32_nt1_rt2")]] kernel mul_mv_mma_t kernel_mul_mv_mma_q6_K_f32<1, 2>;
++template [[host_name("kernel_mul_mv_mma_q6_K_f32_nt2_rt2")]] kernel mul_mv_mma_t kernel_mul_mv_mma_q6_K_f32<2, 2>;
++template [[host_name("kernel_mul_mv_mma_q6_K_f32_nt4_rt2")]] kernel mul_mv_mma_t kernel_mul_mv_mma_q6_K_f32<4, 2>;
++
+ // few-row mat-mat for any type with a 16-weight dequantizer: a lane dequantizes 16 consecutive weights of a 64-weight chunk once for all src1 rows.
+ // MMA step s at MMA-k index j reads chunk weight 16*(j/2) + 8*(j%2) + s.
+ template<short NT, short RT, typename block_q, short nl, void (*dequantize_func)(device const block_q *, short, thread float4x4 &)>
+@@ -750,8 +1093,8 @@ MUL_MV_MMA_GEN("f16",  half4x4,    1,     dequantize_f16)
+ MUL_MV_MMA_GEN("q4_1", block_q4_1, 2,     dequantize_q4_1)
+ MUL_MV_MMA_GEN("q5_0", block_q5_0, 2,     dequantize_q5_0)
+ MUL_MV_MMA_GEN("q5_1", block_q5_1, 2,     dequantize_q5_1)
+-MUL_MV_MMA_GEN("q4_K", block_q4_K, QK_NL, dequantize_q4_K)
+-MUL_MV_MMA_GEN("q6_K", block_q6_K, QK_NL, dequantize_q6_K)
++MUL_MV_MMA_GEN("q4_K",     block_q4_K, QK_NL, dequantize_q4_K)
++MUL_MV_MMA_GEN("q6_K_gen", block_q6_K, QK_NL, dequantize_q6_K)
+ 
+ #if defined(GGML_METAL_HAS_BF16)
+ MUL_MV_MMA_GEN("bf16",    bfloat4x4,     1,     dequantize_bf16)
+-- 
+2.50.1 (Apple Git-155)
+

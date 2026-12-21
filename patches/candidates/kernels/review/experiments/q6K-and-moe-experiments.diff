@@ -1,0 +1,404 @@
+--- a/ggml/src/ggml-metal/ggml-metal-device.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-device.cpp
+@@ -910,6 +910,9 @@
+ 
+     GGML_ASSERT(ne12 <= INT16_MAX && r2 <= INT16_MAX && r3 <= INT16_MAX);
+ 
++    if (getenv("GGML_EXP_Q6_MVNT") && tsrc0 == GGML_TYPE_Q6_K) { // EXPERIMENT
++        snprintf(base, 256, "kernel_mul_mv_ext_q6_K%s_%s_r1_%d", getenv("GGML_EXP_Q6_NR1") ? "y" : "x", ggml_type_name(tsrc1), r1ptg);
++    } else
+     snprintf(base, 256, "kernel_mul_mv_ext_%s_%s_r1_%d", ggml_type_name(tsrc0), ggml_type_name(tsrc1), r1ptg);
+     snprintf(name, 256, "%s_nsg=%d_nxpsg=%d_ne12=%d_r2=%d_r3=%d", base, nsg, nxpsg, ne12, r2, r3);
+ 
+@@ -1022,6 +1025,11 @@
+     // the specialized kernels unroll over a compile-time row length
+     const int ne00 = ggml_metal_mul_mv_mma_kind(tsrc0, rt) != GGML_METAL_MMA_KIND_GEN ? op->src[0]->ne[0] : 0;
+ 
++    // EXPERIMENT (scratch only): GGML_EXP_Q6=fake|nodeq|half swaps the q6_K dequantizer
++    static const char * exp_q6 = getenv("GGML_EXP_Q6");
++    if (exp_q6 && tsrc0 == GGML_TYPE_Q6_K) {
++        snprintf(base, 256, "kernel_mul_mv_mma_q6_K%s_%s_nt%d_rt%d", exp_q6, ggml_type_name(tsrc1), nt, rt);
++    } else
+     snprintf(base, 256, "kernel_mul_mv_mma_%s_%s_nt%d_rt%d", ggml_type_name(tsrc0), ggml_type_name(tsrc1), nt, rt);
+     snprintf(name, 256, "%s_nsg=%d_ne12=%d_r2=%d_r3=%d_ne00=%d_add=%d", base, nsg, ne12, r2, r3, ne00, add);
+ 
+@@ -1946,8 +1954,8 @@
+ size_t ggml_metal_moe_ffn_tab_size(ggml_type type) {
+     // see T::TAB in kernels/moe.metal
+     switch (type) {
+-        case GGML_TYPE_IQ2_XS:  return 512*8 + 128;
+-        case GGML_TYPE_IQ2_S:   return 1024*8;
++        case GGML_TYPE_IQ2_XS:  return 512*8 + 128 + (getenv("GGML_EXP_MOE") ? 128*16 : 0);
++        case GGML_TYPE_IQ2_S:   return 1024*8    + (getenv("GGML_EXP_MOE") ? 256*16 : 0);
+         case GGML_TYPE_IQ3_XXS: return 256*4 + 128;
+         default:                return 0;
+     }
+@@ -1968,12 +1976,14 @@
+     char name[256];
+ 
+     snprintf(base, 256, "kernel_moe_%s_%s_nr%d", kind, ggml_type_name(type), nr);
+-    snprintf(name, 256, "%s_nsg=%d", base, nsg);
++    static const int exp_moe = getenv("GGML_EXP_MOE") ? atoi(getenv("GGML_EXP_MOE")) : 0; // EXPERIMENT
++    snprintf(name, 256, "%s_nsg=%d_exp=%d", base, nsg, exp_moe);
+ 
+     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
+     if (!res.pipeline) {
+         ggml_metal_cv_t cv = ggml_metal_cv_init();
+         ggml_metal_cv_set_int16(cv, nsg, FC_MOE_FFN + 0);
++        ggml_metal_cv_set_int16(cv, exp_moe, FC_MOE_FFN + 1);
+ 
+         res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
+ 
+--- a/ggml/src/ggml-metal/ggml-metal-ops.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+@@ -3250,6 +3250,7 @@
+            op->src[0]->type == GGML_TYPE_Q8_0 ||
+            op->src[0]->type == GGML_TYPE_MXFP4 ||
+            op->src[0]->type == GGML_TYPE_IQ4_NL ||
++           (getenv("GGML_EXP_Q6_MVNT") && op->src[0]->type == GGML_TYPE_Q6_K && ne00 % 256 == 0) || // EXPERIMENT
+            false) && (ne11 >= 2 && ne11 <= 8)
+          ) ||
+          (
+@@ -3275,7 +3276,10 @@
+ 
+         // num threads along row per simdgroup
+         int16_t nxpsg = 0;
+-        if (ne00 % 256 == 0 && ne11 < 3) {
++        static const char * exp_mvnt = getenv("GGML_EXP_Q6_MVNT"); // EXPERIMENT: 2 rows per simdgroup
++        if (exp_mvnt && op->src[0]->type == GGML_TYPE_Q6_K) {
++            nxpsg = getenv("GGML_EXP_Q6_NR1") ? 32 : 16;
++        } else if (ne00 % 256 == 0 && ne11 < 3) {
+             nxpsg = 16;
+         } else if (ne00 % 128 == 0) {
+             nxpsg = 8;
+@@ -3296,8 +3300,9 @@
+                 r1ptg = 3; break;
+             case 4:
+             case 7:
+-            case 8:
+                 r1ptg = 4; break;
++            case 8:
++                r1ptg = (exp_mvnt && op->src[0]->type == GGML_TYPE_Q6_K && atoi(exp_mvnt) == 8) ? 8 : 4; break;
+             case 5:
+                 r1ptg = 5; break;
+             default:
+--- a/ggml/src/ggml-metal/ggml-metal-common.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-common.cpp
+@@ -1,3 +1,4 @@
++#include <cstdlib>
+ #include "ggml-metal-common.h"
+ #include "ggml-metal-fusion.h"
+ 
+@@ -157,6 +158,7 @@
+ bool ggml_metal_op_mul_mat_use_mma(const struct ggml_tensor * op) {
+     const ggml_tensor * src0 = op->src[0];
+     const ggml_tensor * src1 = op->src[1];
++    if ((getenv("GGML_EXP_NOMMA_Q6") || getenv("GGML_EXP_Q6_MVNT")) && src0->type == GGML_TYPE_Q6_K) { return false; } // EXPERIMENT
+ 
+     // the batch shape goes into int16 function constants
+     const bool batch_ok = src1->ne[2] <= INT16_MAX && src1->ne[2]/src0->ne[2] <= INT16_MAX && src1->ne[3]/src0->ne[3] <= INT16_MAX;
+--- a/ggml/src/ggml-metal/kernels/mul_mv_mma.metal
++++ b/ggml/src/ggml-metal/kernels/mul_mv_mma.metal
+@@ -774,3 +774,64 @@
+ MUL_MV_MMA_GEN("tq2_0",   block_tq2_0,   QK_NL, dequantize_tq2_0)
+ 
+ #undef MUL_MV_MMA_GEN
++
++// ---- EXPERIMENT (scratch only): q6_K dequantizer variants for the few-row MMA path ----
++// fake: same loads, minimal conversion (wrong values)
++template <typename type4x4>
++void dequantize_q6_K_fake(device const block_q6_K *xb, short il, thread type4x4 & reg) {
++    const float d_all = xb->d;
++    device const uint16_t * ql = (device const uint16_t *)xb->ql;
++    device const uint16_t * qh = (device const uint16_t *)xb->qh;
++    device const int8_t * scales = (device const int8_t *)xb->scales;
++    ql = ql + 32*(il/8) + 16*((il/2)&1) + 8*(il&1);
++    qh = qh + 16*(il/8) + 8*(il&1);
++    const float dl0 = d_all * scales[(il%2) + 2 * ((il/2))];
++    for (int i = 0; i < 4; ++i) {
++        const uint32_t q = (ql[2*i] | (uint32_t)(ql[2*i+1] << 16)) ^ (qh[2*i] | (uint32_t)(qh[2*i+1] << 16));
++        reg[i] = float4(as_type<uchar4>(q)) * dl0;
++    }
++}
++// nodeq: no weight bytes at all (only d), measures the MMA + activation side
++template <typename type4x4>
++void dequantize_q6_K_nodeq(device const block_q6_K *xb, short il, thread type4x4 & reg) {
++    const float d_all = xb->d;
++    for (int i = 0; i < 4; ++i) {
++        reg[i] = float4(d_all, d_all + 1.0f, d_all + 2.0f, d_all + 3.0f) * (float) (il + i);
++    }
++}
++// half: exact q6_K values, 6-bit bytes widened through the exponent of 2^10 (two weights per op)
++template <typename type4x4>
++void dequantize_q6_K_half(device const block_q6_K *xb, short il, thread type4x4 & reg) {
++    const float d_all = xb->d;
++    device const uint16_t * ql = (device const uint16_t *)xb->ql;
++    device const uint16_t * qh = (device const uint16_t *)xb->qh;
++    device const int8_t * scales = (device const int8_t *)xb->scales;
++    ql = ql + 32*(il/8) + 16*((il/2)&1) + 8*(il&1);
++    qh = qh + 16*(il/8) + 8*(il&1);
++    const float dl = d_all * scales[(il%2) + 2 * ((il/2))];
++    il = (il/2) & 3;
++    const uint32_t kmask1 = il>1 ? (il>2 ? 0xC0C0C0C0 : 0x30303030) : (il>0 ? 0x0C0C0C0C : 0x03030303);
++    const uint32_t kmask2 = il>1 ? 0xF0F0F0F0                       : 0x0F0F0F0F;
++    const uint8_t shr_h = il>2 ? 2 : 0;
++    const uint8_t shl_h = il>1 ? 0 : (il>0 ? 2 : 4);
++    const uint8_t shr_l = il>1 ? 4 : 0;
++    for (int i = 0; i < 4; ++i) {
++        const uint32_t  low = (ql[2*i] | (uint32_t)(ql[2*i+1] << 16)) & kmask2;
++        const uint32_t high = (qh[2*i] | (uint32_t)(qh[2*i+1] << 16)) & kmask1;
++        const uint32_t q = ((high << shl_h) >> shr_h) | (low >> shr_l);
++        // 1024 + q - 1056 = q - 32, exact in half
++        const half2 v02 = as_type<half2>(( q       & 0x00ff00ffu) | 0x64006400u) - half2(1056.0h);
++        const half2 v13 = as_type<half2>(((q >> 8) & 0x00ff00ffu) | 0x64006400u) - half2(1056.0h);
++        reg[i] = float4(v02[0], v13[0], v02[1], v13[1]) * dl;
++    }
++}
++#define MUL_MV_MMA_GEN_X(tname, bq, nl, deq) \
++template [[host_name("kernel_mul_mv_mma_" tname "_f32_nt1_rt1")]] kernel mul_mv_mma_t kernel_mul_mv_mma_gen<1, 1, bq, nl, deq>; \
++template [[host_name("kernel_mul_mv_mma_" tname "_f32_nt2_rt1")]] kernel mul_mv_mma_t kernel_mul_mv_mma_gen<2, 1, bq, nl, deq>; \
++template [[host_name("kernel_mul_mv_mma_" tname "_f32_nt4_rt1")]] kernel mul_mv_mma_t kernel_mul_mv_mma_gen<4, 1, bq, nl, deq>; \
++template [[host_name("kernel_mul_mv_mma_" tname "_f32_nt1_rt2")]] kernel mul_mv_mma_t kernel_mul_mv_mma_gen<1, 2, bq, nl, deq>; \
++template [[host_name("kernel_mul_mv_mma_" tname "_f32_nt2_rt2")]] kernel mul_mv_mma_t kernel_mul_mv_mma_gen<2, 2, bq, nl, deq>; \
++template [[host_name("kernel_mul_mv_mma_" tname "_f32_nt4_rt2")]] kernel mul_mv_mma_t kernel_mul_mv_mma_gen<4, 2, bq, nl, deq>;
++MUL_MV_MMA_GEN_X("q6_Kfake",  block_q6_K, QK_NL, dequantize_q6_K_fake)
++MUL_MV_MMA_GEN_X("q6_Knodeq", block_q6_K, QK_NL, dequantize_q6_K_nodeq)
++MUL_MV_MMA_GEN_X("q6_Khalf",  block_q6_K, QK_NL, dequantize_q6_K_half)
+--- a/ggml/src/ggml-metal/kernels/mul_mv.metal
++++ b/ggml/src/ggml-metal/kernels/mul_mv.metal
+@@ -4184,3 +4184,118 @@
+ 
+ HC_MT_INST(2, 1) HC_MT_INST(3, 1) HC_MT_INST(4, 1) HC_MT_INST(5, 1) HC_MT_INST(6, 1) HC_MT_INST(7, 1) HC_MT_INST(8, 1)
+ HC_MT_INST(2, 2) HC_MT_INST(3, 2) HC_MT_INST(4, 2) HC_MT_INST(5, 2) HC_MT_INST(6, 2) HC_MT_INST(7, 2) HC_MT_INST(8, 2)
++
++// ---- EXPERIMENT (scratch only): q6_K mat-vec for NT = 2..5 src1 rows, the stock q6_K lane layout with the
++// dequantized (scaled) weights of 2 rows kept in registers and the src1 rows streamed through them
++template<short NT, short NR0_>
++kernel void kernel_mul_mv_ext_q6_Kx_f32(
++        constant ggml_metal_kargs_mul_mv_ext & args,
++        device const char * src0,
++        device const char * src1,
++        device       char * dst,
++        uint3   tgpig[[threadgroup_position_in_grid]],
++        ushort  tiisg[[thread_index_in_simdgroup]],
++        ushort  sgitg[[simdgroup_index_in_threadgroup]]) {
++    const short NSG = FC_mul_mv_nsg;
++    constexpr short NR0 = NR0_;
++
++    const int nb = args.ne00/QK_K;
++
++    const int first_row = (tgpig.x*NSG + sgitg)*NR0;
++    const int i11 = tgpig.y*NT;
++    const int i1m = tgpig.z;
++
++    const int i12 = i1m%FC_mul_mv_ne12;
++    const int i13 = i1m/FC_mul_mv_ne12;
++
++    const uint64_t offset0 = (i12/FC_mul_mv_r2)*args.nb02 + (i13/FC_mul_mv_r3)*args.nb03;
++    const uint64_t offset1 = (i12        )*args.nb12 + (i13        )*args.nb13;
++
++    device const block_q6_K * x[NR0];
++    FOR_UNROLL (short r = 0; r < NR0; ++r) {
++        x[r] = (device const block_q6_K *) (src0 + offset0 + (uint64_t) min(first_row + r, args.ne01 - 1)*args.nb01);
++    }
++
++    const short tid = tiisg/2;
++    const short ix  = tiisg%2;
++    const short ip  = tid/8;
++    const short il  = tid%8;
++    const short l0  = 4*il;
++    const short is  = 8*ip + l0/16;
++
++    const short y_offset   = 128*ip + l0;
++    const short q_offset_l =  64*ip + l0;
++    const short q_offset_h =  32*ip + l0;
++
++    device const float * yy[NT];
++    FOR_UNROLL (short t = 0; t < NT; ++t) {
++        yy[t] = (device const float *) (src1 + offset1 + (uint64_t) min(i11 + t, args.ne11 - 1)*args.nb11) + y_offset;
++    }
++
++    float sumf[NR0][NT] = { { 0.f } };
++
++    for (int i = ix; i < nb; i += 2) {
++        float4 w[NR0][4]; // w[r][k][l]: weight l0 + l + 32*k (+128*ip) of block i, row r, times d*scale
++
++        FOR_UNROLL (short r = 0; r < NR0; ++r) {
++            device const uint8_t * q1 = x[r][i].ql + q_offset_l;
++            device const uint8_t * q2 = q1 + 32;
++            device const uint8_t * qh = x[r][i].qh + q_offset_h;
++            device const int8_t  * sc = x[r][i].scales + is;
++            const float d = x[r][i].d;
++
++            // the blocks are only 2-byte aligned (210 bytes): 16-bit loads
++            const uchar4 a1 = as_type<uchar4>(ushort2(((device const ushort *) q1)[0], ((device const ushort *) q1)[1]));
++            const uchar4 a2 = as_type<uchar4>(ushort2(((device const ushort *) q2)[0], ((device const ushort *) q2)[1]));
++            const uchar4 ah = as_type<uchar4>(ushort2(((device const ushort *) qh)[0], ((device const ushort *) qh)[1]));
++
++            const float d0 = d*sc[0];
++            const float d1 = d*sc[2];
++            const float d2 = d*sc[4];
++            const float d3 = d*sc[6];
++
++            const float4 v0 = float4(as_type<char4>((a1 & 0xF) | ((ah & 0x03) << 4)) - 32);
++            const float4 v1 = float4(as_type<char4>((a2 & 0xF) | ((ah & 0x0C) << 2)) - 32);
++            const float4 v2 = float4(as_type<char4>((a1 >> 4)  | ((ah & 0x30) << 0)) - 32);
++            const float4 v3 = float4(as_type<char4>((a2 >> 4)  | ((ah & 0xC0) >> 2)) - 32);
++
++            w[r][0] = v0*d0;
++            w[r][1] = v1*d1;
++            w[r][2] = v2*d2;
++            w[r][3] = v3*d3;
++        }
++
++        FOR_UNROLL (short t = 0; t < NT; ++t) {
++            device const float * y = yy[t] + i*QK_K;
++            const float4 y0 = *(device const float4 *) (y +  0);
++            const float4 y1 = *(device const float4 *) (y + 32);
++            const float4 y2 = *(device const float4 *) (y + 64);
++            const float4 y3 = *(device const float4 *) (y + 96);
++            FOR_UNROLL (short r = 0; r < NR0; ++r) {
++                sumf[r][t] += dot(w[r][0], y0) + dot(w[r][1], y1) + dot(w[r][2], y2) + dot(w[r][3], y3);
++            }
++        }
++    }
++
++    FOR_UNROLL (short t = 0; t < NT; ++t) {
++        FOR_UNROLL (short r = 0; r < NR0; ++r) {
++            const float s = simd_sum(sumf[r][t]);
++            if (tiisg == 0 && first_row + r < args.ne01 && i11 + t < args.ne11) {
++                device float * dst_f32 = (device float *) dst + (uint64_t) i1m*args.ne0*args.ne1 + (uint64_t) (i11 + t)*args.ne0;
++                dst_f32[first_row + r] = s;
++            }
++        }
++    }
++}
++
++typedef decltype(kernel_mul_mv_ext_q6_Kx_f32<2, 2>) mul_mv_ext_q6_Kx_t;
++template [[host_name("kernel_mul_mv_ext_q6_Kx_f32_r1_2")]] kernel mul_mv_ext_q6_Kx_t kernel_mul_mv_ext_q6_Kx_f32<2, 2>;
++template [[host_name("kernel_mul_mv_ext_q6_Kx_f32_r1_3")]] kernel mul_mv_ext_q6_Kx_t kernel_mul_mv_ext_q6_Kx_f32<3, 2>;
++template [[host_name("kernel_mul_mv_ext_q6_Kx_f32_r1_4")]] kernel mul_mv_ext_q6_Kx_t kernel_mul_mv_ext_q6_Kx_f32<4, 2>;
++template [[host_name("kernel_mul_mv_ext_q6_Kx_f32_r1_5")]] kernel mul_mv_ext_q6_Kx_t kernel_mul_mv_ext_q6_Kx_f32<5, 2>;
++template [[host_name("kernel_mul_mv_ext_q6_Kx_f32_r1_8")]] kernel mul_mv_ext_q6_Kx_t kernel_mul_mv_ext_q6_Kx_f32<8, 2>;
++template [[host_name("kernel_mul_mv_ext_q6_Ky_f32_r1_2")]] kernel mul_mv_ext_q6_Kx_t kernel_mul_mv_ext_q6_Kx_f32<2, 1>;
++template [[host_name("kernel_mul_mv_ext_q6_Ky_f32_r1_3")]] kernel mul_mv_ext_q6_Kx_t kernel_mul_mv_ext_q6_Kx_f32<3, 1>;
++template [[host_name("kernel_mul_mv_ext_q6_Ky_f32_r1_4")]] kernel mul_mv_ext_q6_Kx_t kernel_mul_mv_ext_q6_Kx_f32<4, 1>;
++template [[host_name("kernel_mul_mv_ext_q6_Ky_f32_r1_5")]] kernel mul_mv_ext_q6_Kx_t kernel_mul_mv_ext_q6_Kx_f32<5, 1>;
++template [[host_name("kernel_mul_mv_ext_q6_Ky_f32_r1_8")]] kernel mul_mv_ext_q6_Kx_t kernel_mul_mv_ext_q6_Kx_f32<8, 1>;
+--- a/ggml/src/ggml-metal/kernels/moe.metal
++++ b/ggml/src/ggml-metal/kernels/moe.metal
+@@ -19,6 +19,9 @@
+ // is cheaper than the byte -> float conversions
+ 
+ constant short FC_moe_ffn_nsg [[function_constant(FC_MOE_FFN + 0)]];
++// EXPERIMENT (scratch only): 0 = stock, 1 = signs ignored (wrong), 2 = signs xor'ed into the halves, 3 = sign-mask table
++constant short FC_moe_exp_ [[function_constant(FC_MOE_FFN + 1)]];
++constant short FC_moe_exp = is_function_constant_defined(FC_moe_exp_) ? FC_moe_exp_ : 0;
+ 
+ // 4 weights from the 4 grid bytes in g with the sign bits in s (bit j set: weight j is negative), times y[0..3]
+ static inline float moe_dot4(uint g, uint s, thread const float * y) {
+@@ -29,7 +32,44 @@
+            select(y[2], -y[2], bool(s & 4))*float(v02[1]) + select(y[3], -y[3], bool(s & 8))*float(v13[1]);
+ }
+ 
++static inline float moe_dot4_x(uint g, uint s, thread const float * y) {
++    const uint m02 = ((s & 1u) << 15) | ((s & 4u) << 29);
++    const uint m13 = ((s & 2u) << 14) | ((s & 8u) << 28);
++    const half2 v02 = as_type<half2>(as_type<uint>(as_type<half2>(( g       & 0x00ff00ffu) | 0x64006400u) - half2(1024.0h)) ^ m02);
++    const half2 v13 = as_type<half2>(as_type<uint>(as_type<half2>(((g >> 8) & 0x00ff00ffu) | 0x64006400u) - half2(1024.0h)) ^ m13);
++    return y[0]*float(v02[0]) + y[1]*float(v13[0]) + y[2]*float(v02[1]) + y[3]*float(v13[1]);
++}
++
++static inline float moe_dot8_m(uint2 g, uint4 m, thread const float * y) {
++    const half2 a02 = as_type<half2>(as_type<uint>(as_type<half2>(( g.x       & 0x00ff00ffu) | 0x64006400u) - half2(1024.0h)) ^ m.x);
++    const half2 a13 = as_type<half2>(as_type<uint>(as_type<half2>(((g.x >> 8) & 0x00ff00ffu) | 0x64006400u) - half2(1024.0h)) ^ m.y);
++    const half2 b02 = as_type<half2>(as_type<uint>(as_type<half2>(( g.y       & 0x00ff00ffu) | 0x64006400u) - half2(1024.0h)) ^ m.z);
++    const half2 b13 = as_type<half2>(as_type<uint>(as_type<half2>(((g.y >> 8) & 0x00ff00ffu) | 0x64006400u) - half2(1024.0h)) ^ m.w);
++    return y[0]*float(a02[0]) + y[1]*float(a13[0]) + y[2]*float(a02[1]) + y[3]*float(a13[1]) +
++           y[4]*float(b02[0]) + y[5]*float(b13[0]) + y[6]*float(b02[1]) + y[7]*float(b13[1]);
++}
++
++static inline uint4 moe_sign_masks(uint s) {
++    return uint4(((s & 0x01u) << 15) | ((s & 0x04u) << 29), ((s & 0x02u) << 14) | ((s & 0x08u) << 28),
++                 ((s & 0x10u) << 11) | ((s & 0x40u) << 25), ((s & 0x20u) << 10) | ((s & 0x80u) << 24));
++}
++
++static inline float moe_dot4_b(uint g, uint s, thread const float * y) {
++    const uchar4 b = as_type<uchar4>(g);
++    return select(y[0], -y[0], bool(s & 1))*float(b[0]) + select(y[1], -y[1], bool(s & 2))*float(b[1]) +
++           select(y[2], -y[2], bool(s & 4))*float(b[2]) + select(y[3], -y[3], bool(s & 8))*float(b[3]);
++}
++
+ static inline float moe_dot8(uint2 g, uint s, thread const float * y) {
++    if (FC_moe_exp == 4) {
++        return moe_dot4_b(g.x, s, y) + moe_dot4_b(g.y, s >> 4, y + 4);
++    }
++    if (FC_moe_exp == 1) {
++        s = 0;
++    }
++    if (FC_moe_exp == 2) {
++        return moe_dot4_x(g.x, s, y) + moe_dot4_x(g.y, s >> 4, y + 4);
++    }
+     return moe_dot4(g.x, s, y) + moe_dot4(g.y, s >> 4, y + 4);
+ }
+ 
+@@ -52,6 +92,12 @@
+         for (ushort i = tid; i < 128; i += nth) {
+             signs[i] = ksigns_iq2xs[i];
+         }
++        if (FC_moe_exp == 3) {
++            threadgroup uint4 * sm = (threadgroup uint4 *) (tab + TAB);
++            for (ushort i = tid; i < 128; i += nth) {
++                sm[i] = moe_sign_masks(ksigns_iq2xs[i]);
++            }
++        }
+     }
+ 
+     static float dot32(device const block * xb, short ib, thread const float * yl, threadgroup const char * tab) {
+@@ -65,6 +111,15 @@
+         const uint q2v = q2[2];
+         const uint q3 = q2[3];
+ 
++        if (FC_moe_exp == 3) {
++            threadgroup const uint4 * sm = (threadgroup const uint4 *) (tab + TAB);
++            const float s1 = moe_dot8_m(grid[q0  & 511], sm[q0  >> 9], yl +  0) + moe_dot8_m(grid[q1 & 511], sm[q1 >> 9], yl +  8);
++            const float s2 = moe_dot8_m(grid[q2v & 511], sm[q2v >> 9], yl + 16) + moe_dot8_m(grid[q3 & 511], sm[q3 >> 9], yl + 24);
++            const uint8_t sc = xb->scales[ib];
++            const float db = xb->d;
++            return db * ((0.5f + (sc & 0xf))*s1 + (0.5f + (sc >> 4))*s2) * 0.25f;
++        }
++
+         const float s1 = moe_dot8(grid[q0  & 511], signs[q0  >> 9], yl +  0) + moe_dot8(grid[q1 & 511], signs[q1 >> 9], yl +  8);
+         const float s2 = moe_dot8(grid[q2v & 511], signs[q2v >> 9], yl + 16) + moe_dot8(grid[q3 & 511], signs[q3 >> 9], yl + 24);
+ 
+@@ -86,6 +141,12 @@
+             const uint64_t g = iq2s_grid[i];
+             grid[i] = uint2((uint) g, (uint) (g >> 32));
+         }
++        if (FC_moe_exp == 3) {
++            threadgroup uint4 * sm = (threadgroup uint4 *) (tab + TAB);
++            for (ushort i = tid; i < 256; i += nth) {
++                sm[i] = moe_sign_masks(i);
++            }
++        }
+     }
+ 
+     static float dot32(device const block * xb, short ib, thread const float * yl, threadgroup const char * tab) {
+@@ -101,8 +162,15 @@
+         const uint i2 = qs[2] | ((qh << 4) & 0x300);
+         const uint i3 = qs[3] | ((qh << 2) & 0x300);
+ 
+-        const float s1 = moe_dot8(grid[i0], signs[0], yl +  0) + moe_dot8(grid[i1], signs[1], yl +  8);
+-        const float s2 = moe_dot8(grid[i2], signs[2], yl + 16) + moe_dot8(grid[i3], signs[3], yl + 24);
++        float s1, s2;
++        if (FC_moe_exp == 3) {
++            threadgroup const uint4 * sm = (threadgroup const uint4 *) (tab + TAB);
++            s1 = moe_dot8_m(grid[i0], sm[signs[0]], yl +  0) + moe_dot8_m(grid[i1], sm[signs[1]], yl +  8);
++            s2 = moe_dot8_m(grid[i2], sm[signs[2]], yl + 16) + moe_dot8_m(grid[i3], sm[signs[3]], yl + 24);
++        } else {
++            s1 = moe_dot8(grid[i0], signs[0], yl +  0) + moe_dot8(grid[i1], signs[1], yl +  8);
++            s2 = moe_dot8(grid[i2], signs[2], yl + 16) + moe_dot8(grid[i3], signs[3], yl + 24);
++        }
+ 
+         const uint8_t sc = xb->scales[ib];
+         const float db = xb->d;

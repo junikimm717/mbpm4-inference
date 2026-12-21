@@ -1,0 +1,6 @@
+{"label": "mtpU2+ngrammod+SL", "mean_tg_tps": 97.4}
+{"label": "mtpU3p60+ngrammod+SL", "mean_tg_tps": 89.3}
+{"label": "mtpU4p60+ngrammod+SL", "mean_tg_tps": 105.5}
+{"label": "mtpU4p72+ngrammod+SL", "mean_tg_tps": 94.0}
+{"label": "mtpU4p80+ngrammod+SL", "mean_tg_tps": 88.8}
+{"label": "mtpU6p72+ngrammod+SL", "mean_tg_tps": 99.2}

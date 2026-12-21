@@ -1,0 +1,14 @@
+{"label": "q6k_soa", "task": "write", "temp": 0.0, "prompt_n": 52, "pp_tps": 84.9, "gen": 512, "tg_tps": 124.1, "draft_n": 399, "accepted": 349, "accept_rate": 0.875}
+{"label": "q6k_soa", "task": "prose", "temp": 0.0, "prompt_n": 56, "pp_tps": 206.6, "gen": 512, "tg_tps": 101.9, "draft_n": 358, "accepted": 284, "accept_rate": 0.793}
+{"label": "q6k_soa", "task": "think", "temp": 0.0, "prompt_n": 68, "pp_tps": 253.3, "gen": 512, "tg_tps": 104.9, "draft_n": 350, "accepted": 286, "accept_rate": 0.817}
+{"label": "q6k_soa", "task": "write", "temp": 1.0, "prompt_n": 52, "pp_tps": 222.9, "gen": 512, "tg_tps": 113.5, "draft_n": 490, "accepted": 347, "accept_rate": 0.708}
+{"label": "q6k_soa", "task": "prose", "temp": 1.0, "prompt_n": 56, "pp_tps": 228.7, "gen": 512, "tg_tps": 92.7, "draft_n": 435, "accepted": 270, "accept_rate": 0.621}
+{"label": "q6k_soa", "task": "think", "temp": 1.0, "prompt_n": 68, "pp_tps": 251.7, "gen": 512, "tg_tps": 97.6, "draft_n": 373, "accepted": 267, "accept_rate": 0.716}
+{"label": "q6k_soa", "main_tg_tps": 105.8, "mean_tg_tps": 105.8}
+{"label": "q6k_soa", "task": "write", "temp": 0.0, "prompt_n": 52, "pp_tps": 168.1, "gen": 512, "tg_tps": 125.7, "draft_n": 399, "accepted": 349, "accept_rate": 0.875}
+{"label": "q6k_soa", "task": "prose", "temp": 0.0, "prompt_n": 56, "pp_tps": 210.3, "gen": 512, "tg_tps": 102.9, "draft_n": 358, "accepted": 284, "accept_rate": 0.793}
+{"label": "q6k_soa", "task": "think", "temp": 0.0, "prompt_n": 68, "pp_tps": 231.3, "gen": 512, "tg_tps": 105.2, "draft_n": 350, "accepted": 286, "accept_rate": 0.817}
+{"label": "q6k_soa", "task": "write", "temp": 1.0, "prompt_n": 52, "pp_tps": 222.7, "gen": 512, "tg_tps": 115.0, "draft_n": 490, "accepted": 347, "accept_rate": 0.708}
+{"label": "q6k_soa", "task": "prose", "temp": 1.0, "prompt_n": 56, "pp_tps": 231.5, "gen": 512, "tg_tps": 92.6, "draft_n": 435, "accepted": 270, "accept_rate": 0.621}
+{"label": "q6k_soa", "task": "think", "temp": 1.0, "prompt_n": 68, "pp_tps": 252.8, "gen": 512, "tg_tps": 98.3, "draft_n": 373, "accepted": 267, "accept_rate": 0.716}
+{"label": "q6k_soa", "main_tg_tps": 106.6, "mean_tg_tps": 106.6}

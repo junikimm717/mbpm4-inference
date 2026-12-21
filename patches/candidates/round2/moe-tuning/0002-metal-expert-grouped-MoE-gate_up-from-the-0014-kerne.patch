@@ -1,0 +1,326 @@
+From 8d68983c092b6b9143ba490d19f98ca371259fad Mon Sep 17 00:00:00 2001
+From: Juni Kim <junikimm717@gmail.com>
+Date: Sat, 19 Dec 2026 18:29:44 -0500
+Subject: [PATCH 2/2] metal : expert-grouped MoE gate_up from the 0014 kernel
+ (GGML_METAL_MOE_G_MIN=2 to enable; off: slower)
+
+Decodes each 32-weight sub-block once into signed fp16 grid values (exact) and
+runs one FMA per weight for each token of the batch that selected the expert.
+Correct (MOE_FFN 20/20, MOE_FFN_SH 21/21) but slower on real text: spec server
+main metric 82.7 vs 85.7 tok/s (bench/moe-g, moe-g2). 1.8 pairs per expert at
+5 tokens is too little reuse; fewer, uneven threadgroups and register pressure
+(96 regs, 16-32 B spill) cost more than the saved decode.
+---
+ ggml/src/ggml-metal/ggml-metal-common.cpp |   3 +-
+ ggml/src/ggml-metal/ggml-metal-device.cpp |   4 +
+ ggml/src/ggml-metal/ggml-metal-device.h   |   1 +
+ ggml/src/ggml-metal/ggml-metal-ops.cpp    |  16 +-
+ ggml/src/ggml-metal/kernels/moe.metal     | 206 ++++++++++++++++++++++
+ 5 files changed, 225 insertions(+), 5 deletions(-)
+
+diff --git a/ggml/src/ggml-metal/ggml-metal-common.cpp b/ggml/src/ggml-metal/ggml-metal-common.cpp
+index a00467c..200dd5a 100644
+--- a/ggml/src/ggml-metal/ggml-metal-common.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-common.cpp
+@@ -56,7 +56,8 @@ bool ggml_metal_op_mul_mat_id_use_mm(const struct ggml_tensor * op, bool has_sim
+ }
+ 
+ bool ggml_metal_moe_grp_use(const ggml_tensor * ids) {
+-    static const bool disabled = getenv("GGML_METAL_NO_MOE_GRP") != nullptr && atoi(getenv("GGML_METAL_NO_MOE_GRP")) != 0;
++    // opt-in (GGML_METAL_MOE_GRP=1): these kernels are ~20-30% slower than the per-pair kernels (bench/round2-moe)
++    static const bool disabled = !(getenv("GGML_METAL_MOE_GRP") != nullptr && atoi(getenv("GGML_METAL_MOE_GRP")) != 0);
+     static const int  max_tok  = getenv("GGML_METAL_MOE_GRP_MAX") ? atoi(getenv("GGML_METAL_MOE_GRP_MAX")) : 8;
+     return !disabled && ids->ne[1] <= std::min(max_tok, 8) && ids->ne[0]*ids->ne[1] <= 128;
+ }
+diff --git a/ggml/src/ggml-metal/ggml-metal-device.cpp b/ggml/src/ggml-metal/ggml-metal-device.cpp
+index 44f2a40..c5477ce 100644
+--- a/ggml/src/ggml-metal/ggml-metal-device.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-device.cpp
+@@ -1995,6 +1995,10 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_moe_gate_up(ggml
+     return ggml_metal_library_get_pipeline_moe_ffn(lib, "gate_up", type, nr, nsg);
+ }
+ 
++ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_moe_gate_up_g(ggml_metal_library_t lib, ggml_type type, int nr, int nsg) {
++    return ggml_metal_library_get_pipeline_moe_ffn(lib, "gate_up_g", type, nr, nsg);
++}
++
+ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_moe_down(ggml_metal_library_t lib, ggml_type type, int nr, int nsg) {
+     return ggml_metal_library_get_pipeline_moe_ffn(lib, "down", type, nr, nsg);
+ }
+diff --git a/ggml/src/ggml-metal/ggml-metal-device.h b/ggml/src/ggml-metal/ggml-metal-device.h
+index dc72641..7c476d7 100644
+--- a/ggml/src/ggml-metal/ggml-metal-device.h
++++ b/ggml/src/ggml-metal/ggml-metal-device.h
+@@ -166,6 +166,7 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_top_k_mer
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_topk_moe          (ggml_metal_library_t lib, int32_t n_expert, int32_t top_k, bool with_norm, int32_t gating, bool pbias);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_moe_reduce        (ggml_metal_library_t lib, int32_t n_expert_used);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_moe_gate_up       (ggml_metal_library_t lib, enum ggml_type type, int nr, int nsg);
++struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_moe_gate_up_g(ggml_metal_library_t lib, enum ggml_type type, int nr, int nsg);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_moe_down          (ggml_metal_library_t lib, enum ggml_type type, int nr, int nsg);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_moe_grp           (ggml_metal_library_t lib, const char * kind, enum ggml_type type, int nr, int nt, int nsg);
+ size_t ggml_metal_moe_grp_tab_size(enum ggml_type type);
+diff --git a/ggml/src/ggml-metal/ggml-metal-ops.cpp b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+index a83a0ad..1e2ac41 100644
+--- a/ggml/src/ggml-metal/ggml-metal-ops.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+@@ -3818,13 +3818,20 @@ static int ggml_metal_op_moe_gate_up(ggml_metal_op_t ctx, int idx, int n_fuse) {
+ 
+     // simdgroups per threadgroup, rows per threadgroup
+     const int nsg = 2;
+-    const int rpt = 32;
++    static const int g_rpt = getenv("GGML_METAL_MOE_G_RPT") ? atoi(getenv("GGML_METAL_MOE_G_RPT")) : 16;
+ 
+-    const int nr = ggml_metal_moe_ffn_nr(w->ne[1], false);
++    // expert-grouped variant for 2..8 tokens: each distinct expert is decoded once for all of its tokens
++    static const int g_min = getenv("GGML_METAL_MOE_G_MIN") ? atoi(getenv("GGML_METAL_MOE_G_MIN")) : 0;
++    static const int g_nr  = getenv("GGML_METAL_MOE_G_NR")  ? atoi(getenv("GGML_METAL_MOE_G_NR"))  : 1;
++    const bool grouped = g_min > 0 && ids->ne[1] >= g_min && ids->ne[1] <= 8;
++    const int rpt = grouped ? g_rpt : 32;
++
++    const int nr = grouped ? g_nr : ggml_metal_moe_ffn_nr(w->ne[1], false);
+ 
+     GGML_ASSERT(w->ne[1] % nr == 0);
+ 
+-    auto pipeline = ggml_metal_library_get_pipeline_moe_gate_up(lib, w->type, nr, nsg);
++    auto pipeline = grouped ? ggml_metal_library_get_pipeline_moe_gate_up_g(lib, w->type, nr, nsg)
++                            : ggml_metal_library_get_pipeline_moe_gate_up(lib, w->type, nr, nsg);
+ 
+     ggml_metal_kargs_moe_gate_up args = {
+         /*.ne00 =*/ (int32_t) w->ne[0],
+@@ -3841,7 +3848,8 @@ static int ggml_metal_op_moe_gate_up(ggml_metal_op_t ctx, int idx, int n_fuse) {
+         /*.nrpt =*/ std::max(rpt/nr, 1)*nr,
+     };
+ 
+-    const size_t smem = ggml_metal_moe_ffn_tab_size(w->type);
++    // grouped: + the (token, slot) list of the expert, 8 x short2
++    const size_t smem = GGML_PAD(ggml_metal_moe_ffn_tab_size(w->type) + (grouped ? 8*4 : 0), 16);
+ 
+     GGML_ASSERT(smem <= ggml_metal_device_get_props(ctx->dev)->max_theadgroup_memory_size);
+ 
+diff --git a/ggml/src/ggml-metal/kernels/moe.metal b/ggml/src/ggml-metal/kernels/moe.metal
+index ff2f99c..4deb7a8 100644
+--- a/ggml/src/ggml-metal/kernels/moe.metal
++++ b/ggml/src/ggml-metal/kernels/moe.metal
+@@ -148,6 +148,64 @@ struct moe_iq3_xxs {
+     }
+ };
+ 
++
++// ---- expert-grouped gate_up (kernel_moe_gate_up_g): decode a 32-weight sub-block once into signed, scaled
++// floats, then one FMA per weight for every token of the batch that selected the expert ----------------------
++
++// 8 signed grid values (exact in fp16) from the grid bytes in g, sign bits s (bit j set: weight j negative)
++static inline void moe_deq8h(uint2 g, uint s, thread half * w) {
++    FOR_UNROLL (short h = 0; h < 2; ++h) {
++        const uint  gg  = h == 0 ? g.x : g.y;
++        const uint  ss  = s >> 4*h;
++        const half2 v02 = as_type<half2>(( gg       & 0x00ff00ffu) | 0x64006400u) - half2(1024.0h);
++        const half2 v13 = as_type<half2>(((gg >> 8) & 0x00ff00ffu) | 0x64006400u) - half2(1024.0h);
++        w[4*h + 0] = as_type<half>(ushort(as_type<ushort>(v02[0]) ^ ((ss & 1) << 15)));
++        w[4*h + 1] = as_type<half>(ushort(as_type<ushort>(v13[0]) ^ ((ss & 2) << 14)));
++        w[4*h + 2] = as_type<half>(ushort(as_type<ushort>(v02[1]) ^ ((ss & 4) << 13)));
++        w[4*h + 3] = as_type<half>(ushort(as_type<ushort>(v13[1]) ^ ((ss & 8) << 12)));
++    }
++}
++
++// sub-block ib of xb -> w[0..31] signed grid values, f.x scale of w[0..15], f.y scale of w[16..31]
++static inline void moe_deq32h(device const block_iq2_xs * xb, short ib, threadgroup const char * tab, thread half * w, thread float2 & f) {
++    threadgroup const uint2   * grid  = (threadgroup const uint2   *) tab;
++    threadgroup const uint8_t * signs = (threadgroup const uint8_t *) (grid + 512);
++    device const uint16_t * q2 = xb->qs + 4*ib;
++    FOR_UNROLL (short l = 0; l < 4; ++l) {
++        const uint q = q2[l];
++        moe_deq8h(grid[q & 511], signs[q >> 9], w + 8*l);
++    }
++    const uint8_t sc = xb->scales[ib];
++    const float db = float(xb->d)*0.25f;
++    f = float2(db*(0.5f + (sc & 0xf)), db*(0.5f + (sc >> 4)));
++}
++
++static inline void moe_deq32h(device const block_iq2_s * xb, short ib, threadgroup const char * tab, thread half * w, thread float2 & f) {
++    threadgroup const uint2 * grid = (threadgroup const uint2 *) tab;
++    device const uint8_t * qs    = xb->qs + 4*ib;
++    device const uint8_t * signs = xb->qs + QK_K/8 + 4*ib;
++    const uint qh = xb->qh[ib];
++    FOR_UNROLL (short l = 0; l < 4; ++l) {
++        moe_deq8h(grid[qs[l] | ((qh << (8 - 2*l)) & 0x300)], signs[l], w + 8*l);
++    }
++    const uint8_t sc = xb->scales[ib];
++    const float db = float(xb->d)*0.25f;
++    f = float2(db*(0.5f + (sc & 0xf)), db*(0.5f + (sc >> 4)));
++}
++
++static inline void moe_deq32h(device const block_iq3_xxs * xb, short ib, threadgroup const char * tab, thread half * w, thread float2 & f) {
++    threadgroup const uint    * grid  = (threadgroup const uint    *) tab;
++    threadgroup const uint8_t * signs = (threadgroup const uint8_t *) (grid + 256);
++    device const uint8_t  * q3  = xb->qs + 8*ib;
++    device const uint16_t * gas = (device const uint16_t *) (xb->qs + QK_K/4) + 2*ib;
++    const uint aux32 = gas[0] | ((uint) gas[1] << 16);
++    FOR_UNROLL (short l = 0; l < 4; ++l) {
++        moe_deq8h(uint2(grid[q3[2*l + 0]], grid[q3[2*l + 1]]), signs[(aux32 >> 7*l) & 127], w + 8*l);
++    }
++    const float sc = float(xb->d)*(0.5f + (aux32 >> 28))*0.5f;
++    f = float2(sc, sc);
++}
++
+ static inline void moe_load_y(thread float * yl, device const float * y) {
+     device const float4 * y4 = (device const float4 *) y;
+     FOR_UNROLL (short i = 0; i < 8; ++i) {
+@@ -247,6 +305,154 @@ template [[host_name("kernel_moe_gate_up_iq3_xxs_nr4")]] kernel kernel_moe_gate_
+ 
+ // ---- down + router weights + sum over the experts ------------------------------------------------
+ 
++
++// grid as kernel_moe_gate_up (ceil(rows/nrpt), 1, n_used*n_tokens), but only the first pair of each distinct expert
++// works: it runs the rows of that expert for every (token, slot) pair that selected it (at most MOE_G_MAX_PAIRS)
++#define MOE_G_MAX_TOK 4
++
++template <typename T, short NR>
++kernel void kernel_moe_gate_up_g(
++        constant ggml_metal_kargs_moe_gate_up & args,
++        device const char * src0g,
++        device const char * src0u,
++        device const char * src1,
++        device const char * ids,
++        device       char * dst,
++        threadgroup  char * shmem [[threadgroup(0)]],
++        uint3  tgpig[[threadgroup_position_in_grid]],
++        uint3  ntg  [[threadgroups_per_grid]],
++        ushort tiitg[[thread_index_in_threadgroup]],
++        ushort tiisg[[thread_index_in_simdgroup]],
++        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
++    typedef typename T::block block;
++
++    const short NSG = FC_moe_ffn_nsg;
++
++    const int np = ntg.z;
++    const int p  = tgpig.z;
++
++    const int row_beg = tgpig.x*args.nrpt;
++    const int row_end = min(row_beg + args.nrpt, args.ne01);
++
++    #define MOE_G_ID(q) (((device const int32_t *) (ids + ((q) / args.nei0)*args.nbi1))[(q) % args.nei0])
++
++    const int32_t e = MOE_G_ID(p);
++    if (e < 0) {
++        device float * dst_f32 = (device float *) (dst + (p % args.nei0)*args.nb1 + (p / args.nei0)*args.nb2);
++        for (int i = row_beg + tiitg; i < row_end; i += NSG*N_SIMDWIDTH) {
++            dst_f32[i] = 0.0f;
++        }
++        return;
++    }
++
++    // every MOE_G_MAX_TOK-th pair of an expert leads and runs the next MOE_G_MAX_TOK pairs of it
++    int c = 0;
++    for (int q = 0; q < p; ++q) {
++        c += MOE_G_ID(q) == e;
++    }
++    if (c % MOE_G_MAX_TOK != 0) {
++        return;
++    }
++
++    T::fill(shmem, tiitg, NSG*N_SIMDWIDTH);
++
++    threadgroup short2 * lst = (threadgroup short2 *) (shmem + T::TAB); // (token, slot) of the pairs
++    if (tiitg == 0) {
++        short n = 0;
++        for (int q = p; q < np && n < MOE_G_MAX_TOK; ++q) {
++            if (MOE_G_ID(q) == e) {
++                lst[n++] = short2(q / args.nei0, q % args.nei0);
++            }
++        }
++        for (short k = n; k < MOE_G_MAX_TOK; ++k) {
++            lst[k] = short2(-1, -1);
++        }
++    }
++    #undef MOE_G_ID
++
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++
++    short n = 0;
++    for (short k = 0; k < MOE_G_MAX_TOK; ++k) {
++        n += lst[k].x >= 0;
++    }
++
++    device const char * xg = src0g + e*args.nb02;
++    device const char * xu = src0u + e*args.nb02;
++
++    const int nb32 = args.ne00/32;
++
++    for (int first_row = row_beg + sgitg*NR; first_row < row_end; first_row += NSG*NR) {
++        float sg[NR][MOE_G_MAX_TOK];
++        float su[NR][MOE_G_MAX_TOK];
++        FOR_UNROLL (short r = 0; r < NR; ++r) {
++            FOR_UNROLL (short k = 0; k < MOE_G_MAX_TOK; ++k) {
++                sg[r][k] = 0.0f;
++                su[r][k] = 0.0f;
++            }
++        }
++
++        for (int ib32 = tiisg; ib32 < nb32; ib32 += N_SIMDWIDTH) {
++            const int   ibl = ib32 / (QK_K/32);
++            const short ib  = ib32 % (QK_K/32);
++
++            FOR_UNROLL (short r = 0; r < NR; ++r) {
++                half   wg[32], wu[32];
++                float2 fg, fu;
++                moe_deq32h((device const block *) (xg + (first_row + r)*args.nb01) + ibl, ib, shmem, wg, fg);
++                moe_deq32h((device const block *) (xu + (first_row + r)*args.nb01) + ibl, ib, shmem, wu, fu);
++
++                for (short k = 0; k < n; ++k) {
++                    const short2 ts = lst[k];
++                    device const float4 * y4 = (device const float4 *) (src1 + (ts.y % args.ne11)*args.nb11 + ts.x*args.nb12) + 8*ib32;
++                    float g1 = 0.0f, g2 = 0.0f, u1 = 0.0f, u2 = 0.0f;
++                    FOR_UNROLL (short i = 0; i < 4; ++i) {
++                        const float4 y = y4[i];
++                        g1 += dot(float4(wg[4*i], wg[4*i + 1], wg[4*i + 2], wg[4*i + 3]), y);
++                        u1 += dot(float4(wu[4*i], wu[4*i + 1], wu[4*i + 2], wu[4*i + 3]), y);
++                    }
++                    FOR_UNROLL (short i = 4; i < 8; ++i) {
++                        const float4 y = y4[i];
++                        g2 += dot(float4(wg[4*i], wg[4*i + 1], wg[4*i + 2], wg[4*i + 3]), y);
++                        u2 += dot(float4(wu[4*i], wu[4*i + 1], wu[4*i + 2], wu[4*i + 3]), y);
++                    }
++                    FOR_UNROLL (short kk = 0; kk < MOE_G_MAX_TOK; ++kk) {
++                        if (kk == k) {
++                            sg[r][kk] += fg.x*g1 + fg.y*g2;
++                            su[r][kk] += fu.x*u1 + fu.y*u2;
++                        }
++                    }
++                }
++            }
++        }
++
++        for (short k = 0; k < n; ++k) {
++            const short2 ts = lst[k];
++            device float * dst_f32 = (device float *) (dst + ts.y*args.nb1 + ts.x*args.nb2);
++            FOR_UNROLL (short r = 0; r < NR; ++r) {
++                float gk = 0.0f, uk = 0.0f;
++                FOR_UNROLL (short kk = 0; kk < MOE_G_MAX_TOK; ++kk) {
++                    if (kk == k) { gk = sg[r][kk]; uk = su[r][kk]; }
++                }
++                const float g = simd_sum(gk);
++                const float u = simd_sum(uk);
++                if (tiisg == 0) {
++                    dst_f32[first_row + r] = g/(1.0f + exp(-g))*u;
++                }
++            }
++        }
++    }
++}
++
++typedef decltype(kernel_moe_gate_up_g<moe_iq2_xs, 2>) kernel_moe_gate_up_g_t;
++
++template [[host_name("kernel_moe_gate_up_g_iq2_xs_nr1")]]  kernel kernel_moe_gate_up_g_t kernel_moe_gate_up_g<moe_iq2_xs,  1>;
++template [[host_name("kernel_moe_gate_up_g_iq2_xs_nr2")]]  kernel kernel_moe_gate_up_g_t kernel_moe_gate_up_g<moe_iq2_xs,  2>;
++template [[host_name("kernel_moe_gate_up_g_iq2_s_nr1")]]   kernel kernel_moe_gate_up_g_t kernel_moe_gate_up_g<moe_iq2_s,   1>;
++template [[host_name("kernel_moe_gate_up_g_iq2_s_nr2")]]   kernel kernel_moe_gate_up_g_t kernel_moe_gate_up_g<moe_iq2_s,   2>;
++template [[host_name("kernel_moe_gate_up_g_iq3_xxs_nr1")]] kernel kernel_moe_gate_up_g_t kernel_moe_gate_up_g<moe_iq3_xxs, 1>;
++template [[host_name("kernel_moe_gate_up_g_iq3_xxs_nr2")]] kernel kernel_moe_gate_up_g_t kernel_moe_gate_up_g<moe_iq3_xxs, 2>;
++
+ template <typename T, short NR>
+ kernel void kernel_moe_down(
+         constant ggml_metal_kargs_moe_down & args,
+-- 
+2.50.1 (Apple Git-155)
+

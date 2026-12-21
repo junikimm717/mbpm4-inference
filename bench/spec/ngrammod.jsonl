@@ -1,0 +1,7 @@
+{"label": "ngrammod", "task": "write", "temp": 0.0, "prompt_n": 72, "pp_tps": 243.0, "gen": 512, "tg_tps": 50.4, "draft_n": 0, "accepted": 0, "accept_rate": null}
+{"label": "ngrammod", "task": "edit", "temp": 0.0, "prompt_n": 3138, "pp_tps": 605.7, "gen": 512, "tg_tps": 155.5, "draft_n": 504, "accepted": 443, "accept_rate": 0.879}
+{"label": "ngrammod", "task": "prose", "temp": 0.0, "prompt_n": 74, "pp_tps": 259.1, "gen": 512, "tg_tps": 51.8, "draft_n": 0, "accepted": 0, "accept_rate": null}
+{"label": "ngrammod", "task": "write", "temp": 1.0, "prompt_n": 72, "pp_tps": 240.1, "gen": 512, "tg_tps": 50.5, "draft_n": 0, "accepted": 0, "accept_rate": null}
+{"label": "ngrammod", "task": "edit", "temp": 1.0, "prompt_n": 3137, "pp_tps": 630.9, "gen": 512, "tg_tps": 170.0, "draft_n": 568, "accepted": 472, "accept_rate": 0.831}
+{"label": "ngrammod", "task": "prose", "temp": 1.0, "prompt_n": 74, "pp_tps": 257.4, "gen": 512, "tg_tps": 51.8, "draft_n": 64, "accepted": 21, "accept_rate": 0.328}
+{"label": "ngrammod", "mean_tg_tps": 88.3}

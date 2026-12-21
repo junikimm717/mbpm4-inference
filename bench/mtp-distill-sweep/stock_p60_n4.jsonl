@@ -1,0 +1,7 @@
+{"label": "stock_p60_n4", "task": "write", "temp": 0.0, "prompt_n": 52, "pp_tps": 94.2, "gen": 512, "tg_tps": 122.7, "draft_n": 467, "accepted": 355, "accept_rate": 0.76}
+{"label": "stock_p60_n4", "task": "prose", "temp": 0.0, "prompt_n": 56, "pp_tps": 229.6, "gen": 512, "tg_tps": 97.4, "draft_n": 434, "accepted": 281, "accept_rate": 0.647}
+{"label": "stock_p60_n4", "task": "think", "temp": 0.0, "prompt_n": 68, "pp_tps": 252.1, "gen": 512, "tg_tps": 99.1, "draft_n": 438, "accepted": 287, "accept_rate": 0.655}
+{"label": "stock_p60_n4", "task": "write", "temp": 1.0, "prompt_n": 52, "pp_tps": 203.1, "gen": 512, "tg_tps": 108.4, "draft_n": 528, "accepted": 342, "accept_rate": 0.648}
+{"label": "stock_p60_n4", "task": "prose", "temp": 1.0, "prompt_n": 56, "pp_tps": 203.7, "gen": 512, "tg_tps": 83.2, "draft_n": 525, "accepted": 255, "accept_rate": 0.486}
+{"label": "stock_p60_n4", "task": "think", "temp": 1.0, "prompt_n": 68, "pp_tps": 244.0, "gen": 512, "tg_tps": 95.9, "draft_n": 395, "accepted": 269, "accept_rate": 0.681}
+{"label": "stock_p60_n4", "main_tg_tps": 101.1, "mean_tg_tps": 101.1}

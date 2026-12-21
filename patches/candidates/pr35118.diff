@@ -1,0 +1,223 @@
+diff --git a/src/models/clef.cpp b/src/models/clef.cpp
+index 823d8c7b9b4..f3797e910bd 100644
+--- a/src/models/clef.cpp
++++ b/src/models/clef.cpp
+@@ -409,7 +409,6 @@ ggml_tensor * llama_model_clef::graph::build_layer_attn(
+         ggml_element_size(Qcur_full) * n_embd_head * 2,
+         ggml_element_size(Qcur_full) * n_embd_head * 2 * n_head,
+         ggml_element_size(Qcur_full) * n_embd_head);
+-    gate = ggml_cont_2d(ctx0, gate, n_embd_head * n_head, n_tokens);
+ 
+     Vcur = ggml_reshape_3d(ctx0, Vcur, n_embd_head, n_head_kv, n_tokens);
+ 
+@@ -423,7 +422,10 @@ ggml_tensor * llama_model_clef::graph::build_layer_attn(
+                 Qcur, Kcur, Vcur, nullptr, nullptr, nullptr, kq_scale, il);
+     cb(cur, "attn_pregate", il);
+ 
++    // the sigmoid reads the strided gate view in place: gate the attention output per head
++    cur = ggml_reshape_3d(ctx0, cur, n_embd_head, n_head, n_tokens);
+     cur = ggml_mul(ctx0, cur, ggml_sigmoid(ctx0, gate));
++    cur = ggml_reshape_2d(ctx0, cur, n_embd_head * n_head, n_tokens);
+ 
+     cur = build_lora_mm(model.layers[il].wo, cur);
+     cb(cur, "attn_output", il);
+diff --git a/src/models/clover-moe.cpp b/src/models/clover-moe.cpp
+index bc1519d6529..17ef5b2fefc 100644
+--- a/src/models/clover-moe.cpp
++++ b/src/models/clover-moe.cpp
+@@ -247,7 +247,6 @@ ggml_tensor * llama_model_clover_moe::graph::build_layer_attn(
+             ggml_element_size(Qcur_full) * n_embd_head * 2,
+             ggml_element_size(Qcur_full) * n_embd_head * 2 * n_head,
+             ggml_element_size(Qcur_full) * n_embd_head);
+-    gate = ggml_cont_2d(ctx0, gate, n_embd_head * n_head, n_tokens);
+     cb(gate, "gate_reshaped", il);
+ 
+     Vcur = ggml_reshape_3d(ctx0, Vcur, n_embd_head, n_head_kv, n_tokens);
+@@ -266,10 +265,14 @@ ggml_tensor * llama_model_clover_moe::graph::build_layer_attn(
+             Qcur, Kcur, Vcur, nullptr, nullptr, nullptr, kq_scale, il);
+     cb(cur, "attn_pregate", il);
+ 
++    // the sigmoid reads the strided gate view in place: gate the attention output per head
++    cur = ggml_reshape_3d(ctx0, cur, n_embd_head, n_head, n_tokens);
++
+     ggml_tensor * gate_sigmoid = ggml_sigmoid(ctx0, gate);
+     cb(gate_sigmoid, "gate_sigmoid", il);
+ 
+     cur = ggml_mul(ctx0, cur, gate_sigmoid);
++    cur = ggml_reshape_2d(ctx0, cur, n_embd_head * n_head, n_tokens);
+     cb(cur, "attn_gated", il);
+ 
+     cur = build_lora_mm(model.layers[il].wo, cur);
+diff --git a/src/models/qwen35.cpp b/src/models/qwen35.cpp
+index 2746b431031..4ad8f656de4 100644
+--- a/src/models/qwen35.cpp
++++ b/src/models/qwen35.cpp
+@@ -337,7 +337,6 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_attn(
+         ggml_element_size(Qcur_full) * n_embd_head * 2,
+         ggml_element_size(Qcur_full) * n_embd_head * 2 * n_head,
+         ggml_element_size(Qcur_full) * n_embd_head);
+-    gate = ggml_cont_2d(ctx0, gate, n_embd_head * n_head, n_tokens);
+     cb(gate, "gate_reshaped", il);
+ 
+     Vcur = ggml_reshape_3d(ctx0, Vcur, n_embd_head, n_head_kv, n_tokens);
+@@ -358,17 +357,20 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_attn(
+                 Qcur, Kcur, Vcur, nullptr, nullptr, nullptr, kq_scale, il);
+     cb(cur, "attn_pregate", il);
+ 
+-    if (inp_out_ids) {
+-        cur  = ggml_get_rows(ctx0, cur,  inp_out_ids);
+-        gate = ggml_get_rows(ctx0, gate, inp_out_ids);
+-    }
++    // the sigmoid reads the strided gate view in place: gate the attention output per head
++    cur = ggml_reshape_3d(ctx0, cur, n_embd_head, n_head, n_tokens);
+ 
+     ggml_tensor * gate_sigmoid = ggml_sigmoid(ctx0, gate);
+     cb(gate_sigmoid, "gate_sigmoid", il);
+ 
+     cur = ggml_mul(ctx0, cur, gate_sigmoid);
++    cur = ggml_reshape_2d(ctx0, cur, n_embd_head * n_head, n_tokens);
+     cb(cur, "attn_gated", il);
+ 
++    if (inp_out_ids) {
++        cur = ggml_get_rows(ctx0, cur, inp_out_ids);
++    }
++
+     cur = build_lora_mm(model.layers[il].wo, cur);
+     cb(cur, "attn_output", il);
+ 
+@@ -625,7 +627,6 @@ llama_model_qwen35::graph_mtp::graph_mtp(const llm_graph_params & params)
+             ggml_element_size(Qcur_full) * n_embd_head * 2,
+             ggml_element_size(Qcur_full) * n_embd_head * 2 * n_head,
+             ggml_element_size(Qcur_full) * n_embd_head);
+-    gate = ggml_cont_2d(ctx0, gate, n_embd_head * n_head, n_tokens);
+     cb(gate, "mtp_gate", il);
+ 
+     Kcur = ggml_reshape_3d(ctx0, Kcur, n_embd_head, n_head_kv, n_tokens);
+@@ -646,7 +647,10 @@ llama_model_qwen35::graph_mtp::graph_mtp(const llm_graph_params & params)
+             Qcur, Kcur, Vcur, nullptr, nullptr, nullptr, kq_scale, il);
+     cb(cur, "mtp_attn_pregate", il);
+ 
++    // the sigmoid reads the strided gate view in place: gate the attention output per head
++    cur = ggml_reshape_3d(ctx0, cur, n_embd_head, n_head, n_tokens);
+     cur = ggml_mul(ctx0, cur, ggml_sigmoid(ctx0, gate));
++    cur = ggml_reshape_2d(ctx0, cur, n_embd_head * n_head, n_tokens);
+     cur = build_lora_mm(layer.wo, cur);
+     cb(cur, "mtp_attn_out", il);
+ 
+diff --git a/src/models/qwen35moe.cpp b/src/models/qwen35moe.cpp
+index 74f9459edd7..97033405624 100644
+--- a/src/models/qwen35moe.cpp
++++ b/src/models/qwen35moe.cpp
+@@ -345,7 +345,6 @@ ggml_tensor * llama_model_qwen35moe::graph::build_layer_attn(
+         ggml_element_size(Qcur_full) * n_embd_head * 2,
+         ggml_element_size(Qcur_full) * n_embd_head * 2 * n_head,
+         ggml_element_size(Qcur_full) * n_embd_head);
+-    gate = ggml_cont_2d(ctx0, gate, n_embd_head * n_head, n_tokens);
+     cb(gate, "gate_reshaped", il);
+ 
+     Vcur = ggml_reshape_3d(ctx0, Vcur, n_embd_head, n_head_kv, n_tokens);
+@@ -366,17 +365,20 @@ ggml_tensor * llama_model_qwen35moe::graph::build_layer_attn(
+                 Qcur, Kcur, Vcur, nullptr, nullptr, nullptr, kq_scale, il);
+     cb(cur, "attn_pregate", il);
+ 
+-    if (inp_out_ids) {
+-        cur  = ggml_get_rows(ctx0, cur,  inp_out_ids);
+-        gate = ggml_get_rows(ctx0, gate, inp_out_ids);
+-    }
++    // the sigmoid reads the strided gate view in place: gate the attention output per head
++    cur = ggml_reshape_3d(ctx0, cur, n_embd_head, n_head, n_tokens);
+ 
+     ggml_tensor * gate_sigmoid = ggml_sigmoid(ctx0, gate);
+     cb(gate_sigmoid, "gate_sigmoid", il);
+ 
+     cur = ggml_mul(ctx0, cur, gate_sigmoid);
++    cur = ggml_reshape_2d(ctx0, cur, n_embd_head * n_head, n_tokens);
+     cb(cur, "attn_gated", il);
+ 
++    if (inp_out_ids) {
++        cur = ggml_get_rows(ctx0, cur, inp_out_ids);
++    }
++
+     cur = build_lora_mm(model.layers[il].wo, cur);
+     cb(cur, "attn_output", il);
+ 
+@@ -659,7 +661,6 @@ llama_model_qwen35moe::graph_mtp::graph_mtp(const llm_graph_params & params)
+             ggml_element_size(Qcur_full) * n_embd_head * 2,
+             ggml_element_size(Qcur_full) * n_embd_head * 2 * n_head,
+             ggml_element_size(Qcur_full) * n_embd_head);
+-    gate = ggml_cont_2d(ctx0, gate, n_embd_head * n_head, n_tokens);
+     cb(gate, "mtp_gate", il);
+ 
+     Kcur = ggml_reshape_3d(ctx0, Kcur, n_embd_head, n_head_kv, n_tokens);
+@@ -680,7 +681,10 @@ llama_model_qwen35moe::graph_mtp::graph_mtp(const llm_graph_params & params)
+             Qcur, Kcur, Vcur, nullptr, nullptr, nullptr, kq_scale, il);
+     cb(cur, "mtp_attn_pregate", il);
+ 
++    // the sigmoid reads the strided gate view in place: gate the attention output per head
++    cur = ggml_reshape_3d(ctx0, cur, n_embd_head, n_head, n_tokens);
+     cur = ggml_mul(ctx0, cur, ggml_sigmoid(ctx0, gate));
++    cur = ggml_reshape_2d(ctx0, cur, n_embd_head * n_head, n_tokens);
+     cur = build_lora_mm(layer.wo, cur);
+     cb(cur, "mtp_attn_out", il);
+ 
+diff --git a/src/models/qwen3next.cpp b/src/models/qwen3next.cpp
+index 2c093cd09ff..d80bde405a7 100644
+--- a/src/models/qwen3next.cpp
++++ b/src/models/qwen3next.cpp
+@@ -287,12 +287,14 @@ ggml_tensor * llama_model_qwen3next::graph::build_layer_attn(
+                 Qcur, Kcur, Vcur, nullptr, nullptr, nullptr, kq_scale, il);
+     cb(cur, "attn_pregate", il);
+ 
+-    gate = ggml_cont_2d(ctx0, gate, n_embd_head * n_head, n_tokens);
++    // the sigmoid reads the strided gate view in place: gate the attention output per head
++    cur = ggml_reshape_3d(ctx0, cur, n_embd_head, n_head, n_tokens);
+ 
+     gate = ggml_sigmoid(ctx0, gate);
+     cb(gate, "gate_sigmoid", il);
+ 
+     cur = ggml_mul(ctx0, cur, gate);
++    cur = ggml_reshape_2d(ctx0, cur, n_embd_head * n_head, n_tokens);
+     cb(cur, "attn_gated", il);
+ 
+     cur = build_lora_mm(model.layers[il].wo, cur);
+@@ -714,10 +716,12 @@ llama_model_qwen3next::graph_mtp::graph_mtp(const llm_graph_params & params)
+             ggml_element_size(Qcur_full) * n_embd_head * 2 * n_head,
+             ggml_element_size(Qcur_full) * n_embd_head);
+ 
+-    gate = ggml_cont_2d(ctx0, gate, n_embd_head * n_head, n_tokens);
+     cb(gate, "mtp_gate", il);
+ 
++    // the sigmoid reads the strided gate view in place: gate the attention output per head
++    cur = ggml_reshape_3d(ctx0, cur, n_embd_head, n_head, n_tokens);
+     cur = ggml_mul(ctx0, cur, ggml_sigmoid(ctx0, gate));
++    cur = ggml_reshape_2d(ctx0, cur, n_embd_head * n_head, n_tokens);
+     cur = build_lora_mm(layer.wo, cur);
+     cb(cur, "mtp_attn_out", il);
+ 
+diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
+index 9a236cf21a8..21a4c7cd45b 100644
+--- a/src/models/qwen4exp.cpp
++++ b/src/models/qwen4exp.cpp
+@@ -1337,7 +1337,6 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
+         ggml_element_size(Qcur_full) * n_embd_head * 2,
+         ggml_element_size(Qcur_full) * n_embd_head * 2 * n_head,
+         ggml_element_size(Qcur_full) * n_embd_head);
+-    gate = ggml_cont_2d(ctx0, gate, n_embd_head * n_head, n_tokens);
+     cb(gate, "gate_reshaped", il);
+ 
+     Vcur = ggml_reshape_3d(ctx0, Vcur, n_embd_head, n_head_kv, n_tokens);
+@@ -1368,10 +1367,14 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
+     }
+     cb(cur, "attn_pregate", il);
+ 
++    // the sigmoid reads the strided gate view in place: gate the attention output per head
++    cur = ggml_reshape_3d(ctx0, cur, n_embd_head, n_head, n_tokens);
++
+     ggml_tensor * gate_sigmoid = ggml_sigmoid(ctx0, gate);
+     cb(gate_sigmoid, "gate_sigmoid", il);
+ 
+     cur = ggml_mul(ctx0, cur, gate_sigmoid);
++    cur = ggml_reshape_2d(ctx0, cur, n_embd_head * n_head, n_tokens);
+     cb(cur, "attn_gated", il);
+ 
+     cur = build_lora_mm(model.layers[il].wo, cur);
