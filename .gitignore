@@ -3,6 +3,7 @@ vendor/
 *.gguf
 *.tar.gz
 *.tgz
+*.jsonl.gz
 .DS_Store
 **/__pycache__/
 *.pyc
@@ -17,3 +18,6 @@ tools/asm-out/
 tools/third_party/
 tools/mtp-distill/.venv/
 tools/mtp-distill/teacher_extract
+chat-agent/node_modules/
+chat-agent/dist/
+chat-agent/sessions/

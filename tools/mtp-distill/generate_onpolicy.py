@@ -94,14 +94,19 @@ _THINK_PAIR_RE = re.compile(r"<think>(.*?)</think>(.*)", re.DOTALL)
 _THINK_OPEN_RE = re.compile(r"<think>(.*)", re.DOTALL)
 
 
-def format_qwen4_eval_prompt(user_prompt: str, enable_thinking: bool) -> str:
+def format_qwen4_eval_prompt(
+    user_prompt: str,
+    enable_thinking: bool,
+    system_prompt: str = "",
+) -> str:
     """Build the EXACT Qwen4 prompt prefix matching Qwen4's Jinja chat template."""
     effort = "high" if enable_thinking else "off"
-    header = (
-        f"<|im_start|>system\nReasoning effort is set to {effort}.<|im_end|>\n"
-        f"<|im_start|>user\n{user_prompt.strip()}<|im_end|>\n"
-        f"<|im_start|>assistant\n"
-    )
+    parts = [f"<|im_start|>system\nReasoning effort is set to {effort}.<|im_end|>\n"]
+    if system_prompt and system_prompt.strip():
+        parts.append(f"<|im_start|>system\n{system_prompt.strip()}<|im_end|>\n")
+    parts.append(f"<|im_start|>user\n{user_prompt.strip()}<|im_end|>\n")
+    parts.append("<|im_start|>assistant\n")
+    header = "".join(parts)
     if enable_thinking:
         return header + "<think>\n"
     return header + "<think></think>"
@@ -115,10 +120,15 @@ def build_chat_request_payload(
     top_p: float = 0.95,
     top_k: int = 20,
     min_p: float = 0.0,
+    system_prompt: str = "",
 ) -> Dict[str, Any]:
     """Build an OpenAI `/v1/chat/completions` request payload matching `serve.sh`."""
+    messages: List[Dict[str, str]] = []
+    if system_prompt and system_prompt.strip():
+        messages.append({"role": "system", "content": system_prompt.strip()})
+    messages.append({"role": "user", "content": user_prompt})
     payload: Dict[str, Any] = {
-        "messages": [{"role": "user", "content": user_prompt}],
+        "messages": messages,
         "max_tokens": int(max_gen_tokens),
         "temperature": float(temp),
         "top_p": float(top_p),
@@ -185,6 +195,7 @@ def reconstruct_qwen4_rollout(
     user_prompt: str,
     response_json: Dict[str, Any],
     enable_thinking: bool,
+    system_prompt: str = "",
 ) -> Tuple[Optional[str], int, int]:
     """Reconstruct exact Qwen4 chat text from an OpenAI `/v1/chat/completions` response.
 
@@ -206,9 +217,13 @@ def reconstruct_qwen4_rollout(
     effort = "high" if enable_thinking else "off"
     parts: List[str] = [
         f"<|im_start|>system\nReasoning effort is set to {effort}.<|im_end|>\n",
+    ]
+    if system_prompt and system_prompt.strip():
+        parts.append(f"<|im_start|>system\n{system_prompt.strip()}<|im_end|>\n")
+    parts.extend([
         f"<|im_start|>user\n{user_prompt.strip()}<|im_end|>\n",
         "<|im_start|>assistant\n",
-    ]
+    ])
 
     if reasoning:
         if thought_closed:
@@ -243,7 +258,7 @@ def reconstruct_qwen4_rollout(
 # Prompt source streaming (HF datasets + optional JSONL + built-in pi prompts)
 # ---------------------------------------------------------------------------
 
-def _iter_prompts_from_jsonl(path: str) -> Iterator[Tuple[str, str, Optional[bool]]]:
+def _iter_prompts_from_jsonl(path: str) -> Iterator[Tuple[str, str, Optional[bool], Dict[str, Any]]]:
     with open(path, "r", encoding="utf-8") as f:
         for line in f:
             line = line.strip()
@@ -254,13 +269,22 @@ def _iter_prompts_from_jsonl(path: str) -> Iterator[Tuple[str, str, Optional[boo
             except Exception:
                 continue
             p = (obj.get("prompt") or obj.get("instruction") or obj.get("question") or obj.get("text") or "").strip()
-            if len(p) < 20 or len(p) > 3000:
+            if len(p) < 15 or len(p) > 3500:
                 continue
             bucket = str(obj.get("bucket") or "custom")
             pref = obj.get("enable_thinking")
             if not isinstance(pref, bool):
                 pref = None
-            yield bucket, p, pref
+            meta: Dict[str, Any] = {}
+            if isinstance(obj.get("force_thinking"), bool):
+                meta["force_thinking"] = obj["force_thinking"]
+            if isinstance(obj.get("system"), str) and obj["system"].strip():
+                meta["system"] = obj["system"].strip()
+            if isinstance(obj.get("temperature"), (int, float)):
+                meta["temperature"] = float(obj["temperature"])
+            if isinstance(obj.get("top_p"), (int, float)):
+                meta["top_p"] = float(obj["top_p"])
+            yield bucket, p, pref, meta
 
 
 def _iter_hf_openthoughts(seed: int) -> Iterator[Tuple[str, str, Optional[bool]]]:
@@ -370,13 +394,14 @@ def collect_prompt_pool(
     n_needed: int,
     seed: int,
     prompts_jsonl: str = "",
-) -> List[Tuple[str, str, Optional[bool]]]:
+    include_builtin: bool = True,
+) -> List[Tuple[str, str, Optional[bool], Dict[str, Any]]]:
     """Collect `n_needed` diverse prompts from custom JSONL, built-in pi prompts, and HF datasets."""
     rng = random.Random(seed)
-    pool: List[Tuple[str, str, Optional[bool]]] = []
+    pool: List[Tuple[str, str, Optional[bool], Dict[str, Any]]] = []
     seen: set[int] = set()
 
-    def add_item(item: Tuple[str, str, Optional[bool]]) -> bool:
+    def add_item(item: Tuple[str, str, Optional[bool], Dict[str, Any]]) -> bool:
         h = hash(item[1][:200])
         if h in seen:
             return False
@@ -384,9 +409,10 @@ def collect_prompt_pool(
         pool.append(item)
         return True
 
-    # Always include built-in pi-style prompts first
-    for item in BUILTIN_PI_PROMPTS:
-        add_item(item)
+    # Include built-in English pi-style prompts unless disabled (e.g. for pure Korean/multilingual pools)
+    if include_builtin:
+        for b, p, pref in BUILTIN_PI_PROMPTS:
+            add_item((b, p, pref, {}))
 
     if prompts_jsonl:
         print(f"[onpolicy] loading prompts from {prompts_jsonl} ...", flush=True)
@@ -394,8 +420,9 @@ def collect_prompt_pool(
             add_item(item)
             if len(pool) >= n_needed:
                 break
-        if len(pool) >= n_needed:
+        if len(pool) >= n_needed or not include_builtin:
             rng.shuffle(pool)
+            print(f"[onpolicy] loaded {len(pool):,} prompts from {prompts_jsonl} (no HF fallback)", flush=True)
             return pool[:n_needed]
 
     remaining = max(0, n_needed - len(pool))
@@ -421,8 +448,8 @@ def collect_prompt_pool(
         print(f"[onpolicy] streaming prompts from {name} (quota={quota:,})...", flush=True)
         try:
             it = iter(fn(seed + idx * 131))
-            for item in it:
-                if add_item(item):
+            for b, p, pref in it:
+                if add_item((b, p, pref, {})):
                     got += 1
                 if got >= quota:
                     working_iters.append((name, it))
@@ -438,8 +465,8 @@ def collect_prompt_pool(
             if len(pool) >= n_needed:
                 break
             try:
-                for item in it:
-                    add_item(item)
+                for b, p, pref in it:
+                    add_item((b, p, pref, {}))
                     if len(pool) >= n_needed:
                         break
             except Exception as e:
@@ -575,7 +602,7 @@ def kill_llama_servers(procs: List[Tuple[int, subprocess.Popen, str]]) -> None:
 async def run_rollouts_async(
     ports: List[int],
     concurrency_per_gpu: int,
-    work_items: List[Tuple[str, str, bool]],
+    work_items: List[Tuple[str, str, bool, Dict[str, Any]]],
     max_gen_tokens: int,
     target_train_tokens: int,
     target_val_tokens: int,
@@ -585,7 +612,7 @@ async def run_rollouts_async(
 ) -> Dict[str, Any]:
     """Keep all `len(ports) * concurrency_per_gpu` slots saturated until token budgets are met."""
     total_target = target_train_tokens + target_val_tokens
-    queue: asyncio.Queue[Optional[Tuple[str, str, bool]]] = asyncio.Queue()
+    queue: asyncio.Queue[Optional[Tuple[str, str, bool, Dict[str, Any]]]] = asyncio.Queue()
 
     # Fill queue (wrap around work_items with fresh randomness if somehow exhausted before token target)
     item_cursor = 0
@@ -663,11 +690,17 @@ async def run_rollouts_async(
             if item is None:
                 break
 
-            bucket, prompt_text, enable_thinking = item
+            bucket, prompt_text, enable_thinking, meta = item
+            sys_prompt = str(meta.get("system") or "")
+            req_temp = float(meta.get("temperature", 1.0))
+            req_top_p = float(meta.get("top_p", 0.95))
             payload = build_chat_request_payload(
                 user_prompt=prompt_text,
                 enable_thinking=enable_thinking,
                 max_gen_tokens=max_gen_tokens,
+                temp=req_temp,
+                top_p=req_top_p,
+                system_prompt=sys_prompt,
             )
 
             resp: Optional[Dict[str, Any]] = None
@@ -693,9 +726,9 @@ async def run_rollouts_async(
                 continue
 
             full_text, p_toks, c_toks = reconstruct_qwen4_rollout(
-                prompt_text, resp, enable_thinking
+                prompt_text, resp, enable_thinking, system_prompt=sys_prompt
             )
-            if full_text is None or c_toks < 16:
+            if full_text is None or c_toks < 8:
                 state["skipped_short"] += 1
                 continue
 
@@ -888,11 +921,41 @@ def run_self_test() -> None:
         "<|im_start|>assistant\n<think></think>def fib(n):\n    return n if n < 2 else fib(n-1) + fib(n-2)<|im_end|>\n"
     ), f"Unexpected no-think reconstruction:\n{txt5!r}"
 
-    # 7. Eval prompt formatting
+    # 7. Custom system prompt + thinking OFF (matches PROFILE=translate / Qwen4 Jinja exactly)
+    p_tr = build_chat_request_payload(
+        "Translate from English to Korean:\nHello world.",
+        enable_thinking=False,
+        max_gen_tokens=256,
+        temp=0.7,
+        top_p=0.8,
+        system_prompt="You are a professional translator.",
+    )
+    assert len(p_tr["messages"]) == 2 and p_tr["messages"][0]["role"] == "system"
+    assert p_tr["temperature"] == 0.7 and p_tr["top_p"] == 0.8
+    resp_tr = {
+        "choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "안녕하세요, 세계."}}],
+        "usage": {"prompt_tokens": 30, "completion_tokens": 10},
+    }
+    txt6, _, _ = reconstruct_qwen4_rollout(
+        "Translate from English to Korean:\nHello world.",
+        resp_tr,
+        enable_thinking=False,
+        system_prompt="You are a professional translator.",
+    )
+    assert txt6 == (
+        "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n"
+        "<|im_start|>system\nYou are a professional translator.<|im_end|>\n"
+        "<|im_start|>user\nTranslate from English to Korean:\nHello world.<|im_end|>\n"
+        "<|im_start|>assistant\n<think></think>안녕하세요, 세계.<|im_end|>\n"
+    ), f"Unexpected system+nothink reconstruction:\n{txt6!r}"
+
+    # 8. Eval prompt formatting
     ep_on = format_qwen4_eval_prompt("Test prompt", enable_thinking=True)
     ep_off = format_qwen4_eval_prompt("Test prompt", enable_thinking=False)
+    ep_sys = format_qwen4_eval_prompt("Test prompt", enable_thinking=False, system_prompt="Be concise.")
     assert ep_on.endswith("<|im_start|>assistant\n<think>\n")
     assert ep_off.endswith("<|im_start|>assistant\n<think></think>")
+    assert "<|im_start|>system\nBe concise.<|im_end|>\n" in ep_sys and ep_sys.endswith("<think></think>")
     assert len(BUILTIN_PI_PROMPTS) >= 35
 
     print(f"[self-test] ALL CHECKS PASSED! ({len(BUILTIN_PI_PROMPTS)} built-in pi prompts verified)")
@@ -917,6 +980,7 @@ def main() -> None:
     ap.add_argument("--concurrency-per-gpu", type=int, default=12, help="Parallel slots (-np) per GPU (default: 12)")
     ap.add_argument("--max-gen-tokens", type=int, default=768, help="Max generation tokens per rollout (default: 768)")
     ap.add_argument("--thinking-ratio", type=float, default=0.60, help="Fraction of rollouts with thinking ON (default: 0.60)")
+    ap.add_argument("--no-builtin-prompts", action="store_true", help="Do not prepend built-in English pi prompts")
     ap.add_argument("--base-port", type=int, default=8100, help="Starting TCP port for llama-server workers (default: 8100)")
     ap.add_argument("--seed", type=int, default=42, help="Random seed")
     ap.add_argument("--dump-prompts-only", type=str, default="", help="Collect prompt pool to JSONL and exit (no GPU needed)")
@@ -930,15 +994,21 @@ def main() -> None:
     if args.dump_prompts_only:
         est_toks_per_rollout = max(250, int(args.max_gen_tokens * 0.65))
         n_prompts_needed = int(((args.target_tokens + args.val_tokens) / est_toks_per_rollout) * 1.45) + args.eval_prompts + 500
-        pool = collect_prompt_pool(n_prompts_needed, seed=args.seed, prompts_jsonl=args.prompts_jsonl)
+        pool = collect_prompt_pool(
+            n_prompts_needed,
+            seed=args.seed,
+            prompts_jsonl=args.prompts_jsonl,
+            include_builtin=not args.no_builtin_prompts,
+        )
         d = os.path.dirname(os.path.abspath(args.dump_prompts_only))
         if d:
             os.makedirs(d, exist_ok=True)
         with open(args.dump_prompts_only, "w", encoding="utf-8") as f:
-            for bucket, text, pref in pool:
+            for bucket, text, pref, meta in pool:
                 rec: Dict[str, Any] = {"prompt": text, "bucket": bucket}
                 if pref is not None:
                     rec["enable_thinking"] = pref
+                rec.update(meta)
                 f.write(json.dumps(rec, ensure_ascii=False) + "\n")
         print(f"[onpolicy] dumped {len(pool):,} prompts -> {args.dump_prompts_only}", flush=True)
         return
@@ -948,35 +1018,41 @@ def main() -> None:
 
     rng = random.Random(args.seed)
 
-    # Estimate how many prompts we need (conservative ~450 tokens/rollout + 40% headroom)
-    est_toks_per_rollout = max(250, int(args.max_gen_tokens * 0.65))
-    n_prompts_needed = int(((args.target_tokens + args.val_tokens) / est_toks_per_rollout) * 1.4) + args.eval_prompts + 200
+    # Estimate how many prompts we need (conservative ~350 tokens/rollout + 45% headroom)
+    est_toks_per_rollout = max(250, int(args.max_gen_tokens * 0.50))
+    n_prompts_needed = int(((args.target_tokens + args.val_tokens) / est_toks_per_rollout) * 1.45) + args.eval_prompts + 200
     print(
         f"[onpolicy] target_train={args.target_tokens:,} tok, val={args.val_tokens:,} tok, "
         f"n_gpus={args.n_gpus} x {args.concurrency_per_gpu} slots, max_gen={args.max_gen_tokens}, "
-        f"thinking_ratio={args.thinking_ratio:.2f} -> collecting ~{n_prompts_needed:,} prompts",
+        f"thinking_ratio={args.thinking_ratio:.2f}, include_builtin={not args.no_builtin_prompts} "
+        f"-> collecting ~{n_prompts_needed:,} prompts",
         flush=True,
     )
 
-    pool = collect_prompt_pool(n_prompts_needed, seed=args.seed, prompts_jsonl=args.prompts_jsonl)
+    pool = collect_prompt_pool(
+        n_prompts_needed,
+        seed=args.seed,
+        prompts_jsonl=args.prompts_jsonl,
+        include_builtin=not args.no_builtin_prompts,
+    )
     if not pool:
         print("[onpolicy] ERROR: prompt pool is empty!", file=sys.stderr)
         sys.exit(1)
 
-    # Assign thinking ON/OFF to hit overall `--thinking-ratio` (~60% ON / 40% OFF)
-    assigned: List[Tuple[str, str, bool]] = []
-    for bucket, text, pref in pool:
-        if pref is True:
-            # 85% ON for thinking-preferred prompts so OpenThoughts/pi_reasoning mostly think
+    # Assign thinking ON/OFF (respecting force_thinking strictly when present)
+    assigned: List[Tuple[str, str, bool, Dict[str, Any]]] = []
+    for bucket, text, pref, meta in pool:
+        if "force_thinking" in meta and isinstance(meta["force_thinking"], bool):
+            think = meta["force_thinking"]
+        elif pref is True:
             think = rng.random() < min(0.95, args.thinking_ratio + 0.25)
         elif pref is False:
-            # 25% ON for prose-preferred prompts
             think = rng.random() < max(0.10, args.thinking_ratio - 0.35)
         else:
             think = rng.random() < args.thinking_ratio
-        assigned.append((bucket, text, think))
+        assigned.append((bucket, text, think, meta))
 
-    # Carve out held-out eval prompts (mix of built-in pi + HF prompts, never used in rollouts)
+    # Carve out held-out eval prompts (never used in rollouts)
     eval_slice = assigned[: args.eval_prompts]
     rollout_items = assigned[args.eval_prompts :]
     if not rollout_items:
@@ -987,11 +1063,12 @@ def main() -> None:
         if ev_dir:
             os.makedirs(ev_dir, exist_ok=True)
         with open(args.out_eval_prompts, "w", encoding="utf-8") as ef:
-            for bucket, text, think in eval_slice:
+            for bucket, text, think, meta in eval_slice:
+                sys_p = str(meta.get("system") or "")
                 ef.write(
                     json.dumps(
                         {
-                            "prompt": format_qwen4_eval_prompt(text, enable_thinking=think),
+                            "prompt": format_qwen4_eval_prompt(text, enable_thinking=think, system_prompt=sys_p),
                             "bucket": bucket,
                             "enable_thinking": think,
                         },

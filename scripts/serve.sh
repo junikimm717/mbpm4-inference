@@ -1,38 +1,88 @@
 #!/usr/bin/env bash
 # Start an OpenAI-compatible llama-server for the pinned model with the tuned config.
 # Extra args are appended (later flags override earlier ones).
-#   PROFILE=fast    (default) adaptive MTP (Q8 head, sampled drafts verified by rejection sampling; up to 4 drafts, stop below p=0.6) + ngram-mod spec decoding + LM-head shortlist: best decode
-#   PROFILE=prefill no spec decoding, exact LM head: ~10-14% faster prefill, ~1.8x slower decode
+#   PROFILE=fast      (default) agent/chat: 100K ctx, thinking on, adaptive MTP (V2 distilled Q8) + ngram-mod + shortlist
+#   PROFILE=translate low-latency translation: 4K ctx, thinking off, 1 GiB PLE RAM cache, low temp, adaptive MTP + shortlist
+#   PROFILE=prefill   no spec decoding, exact LM head: ~10-14% faster prefill, ~1.8x slower decode
 set -euo pipefail
 cd "$(dirname "$0")/.."
+_HOST=${HOST:-}
+_PORT=${PORT:-}
 source config.env
+HOST=${_HOST:-$HOST}
+PORT=${_PORT:-$PORT}
 BIN=vendor/llama.cpp/build/bin
 PROFILE=${PROFILE:-fast}
 
 SPEC=()
-if [ "$PROFILE" = fast ]; then
-  # Approximate 1-bit LM-head prefilter, exact rescoring of top 1024 (PR #34304 + 0025 + 0029 Q1_0 LUT). Unset to disable.
-  export LLAMA_OUTPUT_SHORTLIST_K=${LLAMA_OUTPUT_SHORTLIST_K:-1024}
-  export LLAMA_OUTPUT_SHORTLIST_MAX_TOKENS=${LLAMA_OUTPUT_SHORTLIST_MAX_TOKENS:-8}
-  # Prefer AD-IQ2_XS-distilled MTP head when present (override with MTP_PATH=... to compare against stock Unsloth MTP)
+MODE_ARGS=()
+SERVE_CTX="$CTX"
+CACHE_RAM=4096
+MODEL_ALIAS="${MODEL_ALIAS:-qwen4-35b-a3b-uncensored}"
+MODEL_TAGS="${MODEL_TAGS:-}"
+DISPLAY_NAME="${MODEL_DISPLAY_NAME:-$MODEL_ALIAS}"
+
+# Prefer AD-IQ2_XS-distilled MTP head when present (V3-KO for translate, V2 for fast; override with MTP_PATH=...)
+if [ "$PROFILE" = "translate" ] && [ -n "${MTP_TRANSLATE_FILE:-}" ] && [ -f "$DRAFT_DIR/$MTP_TRANSLATE_FILE" ]; then
+  MTP_DEFAULT="$DRAFT_DIR/$MTP_TRANSLATE_FILE"
+else
   MTP_DEFAULT="$DRAFT_DIR/$MTP_DISTILLED_FILE"
-  [ -f "$MTP_DEFAULT" ] || MTP_DEFAULT="$DRAFT_DIR/unsloth/$MTP_FILE"
-  MTP_PATH="${MTP_PATH:-$MTP_DEFAULT}"
-  SPEC=(-md "$MTP_PATH" --spec-type draft-mtp,ngram-mod --spec-draft-n-max 4 --spec-draft-p-min 0.6 --spec-draft-sampling probabilistic
-        --spec-ngram-mod-n-match 24 --spec-ngram-mod-n-min 48 --spec-ngram-mod-n-max 64)
 fi
+[ -f "$MTP_DEFAULT" ] || MTP_DEFAULT="$DRAFT_DIR/unsloth/$MTP_FILE"
+MTP_PATH="${MTP_PATH:-$MTP_DEFAULT}"
+
+case "$PROFILE" in
+  fast)
+    # Approximate 1-bit LM-head prefilter, exact rescoring of top 1024 (PR #34304 + 0025 + 0029 Q1_0 LUT). Unset to disable.
+    export LLAMA_OUTPUT_SHORTLIST_K=${LLAMA_OUTPUT_SHORTLIST_K:-1024}
+    export LLAMA_OUTPUT_SHORTLIST_MAX_TOKENS=${LLAMA_OUTPUT_SHORTLIST_MAX_TOKENS:-8}
+    MODEL_TAGS="${MODEL_TAGS:-model=${DISPLAY_NAME},profile=agent,label=Agent,thinking}"
+    SPEC=(-md "$MTP_PATH" --spec-type draft-mtp,ngram-mod
+          --spec-draft-n-max "${DRAFT_N_MAX:-4}" --spec-draft-p-min "${DRAFT_P_MIN:-0.6}"
+          --spec-draft-sampling "${DRAFT_SAMPLING:-probabilistic}"
+          --spec-ngram-mod-n-match 24 --spec-ngram-mod-n-min 48 --spec-ngram-mod-n-max 64)
+    MODE_ARGS=(--reasoning-format deepseek --temp 1.0 --top-p 0.95 --top-k 20 --min-p 0.0)
+    ;;
+  translate)
+    # Low-latency short-context translation: shrink KV (~80 MB vs ~2 GB), give freed RAM to hot PLE n-grams, disable thinking.
+    SERVE_CTX="${TRANSLATE_CTX:-4096}"
+    CACHE_RAM="${TRANSLATE_CACHE_RAM:-1024}"
+    export LLAMA_QWEN4_PLE_CACHE_MIB=${LLAMA_QWEN4_PLE_CACHE_MIB:-1024}
+    export LLAMA_OUTPUT_SHORTLIST_K=${LLAMA_OUTPUT_SHORTLIST_K:-1024}
+    export LLAMA_OUTPUT_SHORTLIST_MAX_TOKENS=${LLAMA_OUTPUT_SHORTLIST_MAX_TOKENS:-8}
+    export LLAMA_SERVER_SKIP_END_CHECKPOINT=${LLAMA_SERVER_SKIP_END_CHECKPOINT:-1}
+    MODEL_TAGS="${MODEL_TAGS:-model=${DISPLAY_NAME},profile=translate,label=Translate,ui=translate,langs=en|ko|es,no-thinking}"
+    SPEC=(-md "$MTP_PATH" --spec-type draft-mtp,ngram-mod
+          --spec-draft-n-max "${DRAFT_N_MAX:-4}" --spec-draft-p-min "${DRAFT_P_MIN:-0.5}"
+          --spec-draft-sampling "${DRAFT_SAMPLING:-probabilistic}"
+          --spec-ngram-mod-n-match 16 --spec-ngram-mod-n-min 24 --spec-ngram-mod-n-max 48)
+    MODE_ARGS=(--reasoning off --reasoning-effort off --reasoning-budget 0
+               --reasoning-format deepseek
+               --temp "${TRANSLATE_TEMP:-0.7}" --top-p "${TRANSLATE_TOP_P:-0.8}"
+               --top-k "${TRANSLATE_TOP_K:-20}" --min-p 0.0)
+    ;;
+  prefill)
+    MODEL_TAGS="${MODEL_TAGS:-model=${DISPLAY_NAME},profile=prefill,label=Prefill}"
+    MODE_ARGS=(--reasoning-format deepseek --temp 1.0 --top-p 0.95 --top-k 20 --min-p 0.0)
+    ;;
+  *)
+    echo "unknown PROFILE: $PROFILE (expected: fast, translate, prefill)" >&2
+    exit 1
+    ;;
+esac
 
 exec "$BIN/llama-server" \
   -m "$MODEL_DIR/$MODEL_MAIN" \
-  --alias qwen4-35b-a3b-uncensored \
-  --host "$HOST" --port "$PORT" \
-  -c "$CTX" -np 1 \
+  --alias "$MODEL_ALIAS" \
+  --tags "$MODEL_TAGS" \
+  --host "${HOST}" --port "${PORT}" \
+  -c "$SERVE_CTX" -np "${N_PARALLEL:-1}" \
   -ngl 999 -fa on -ctk f16 -ctv f16 \
   -b 2048 -ub 1024 \
   --lazy-mode on \
   "${SPEC[@]}" \
-  --cache-ram 4096 \
-  --jinja --reasoning-format deepseek \
-  --temp 1.0 --top-p 0.95 --top-k 20 --min-p 0.0 \
+  --cache-ram "$CACHE_RAM" \
+  --jinja \
+  "${MODE_ARGS[@]}" \
   --metrics \
   "$@"

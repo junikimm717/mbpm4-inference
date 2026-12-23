@@ -1,0 +1,37 @@
+{
+  "seed": 2026,
+  "elapsed_sec": 112.5,
+  "prompts_total": 34220,
+  "prompts_by_bucket": {
+    "ko_pi_code": 10,
+    "ko_reasoning": 5,
+    "ko_prose": 5,
+    "translate_en_ko": 4700,
+    "translate_ko_en": 2600,
+    "translate_ko_es": 1500,
+    "translate_es_ko": 2200,
+    "translate_es_en": 600,
+    "ko_code": 6000,
+    "ko_ultrafeedback": 3200,
+    "evol_ko": 2800,
+    "ko_orca_math": 2200,
+    "ko_openorca": 1800,
+    "ko_alpaca": 1800,
+    "ko_webtext_prose": 2600,
+    "ko_wiki_prose": 2200
+  },
+  "offpolicy_docs_total": 8079,
+  "offpolicy_est_tokens_total": 4601571,
+  "offpolicy_est_tokens_by_bucket": {
+    "off_translate_ko_en": 442696,
+    "off_translate_en_ko": 1121804,
+    "off_ko_code": 1012132,
+    "off_ko_ultrafeedback": 404854,
+    "off_evol_ko": 354370,
+    "off_ko_alpaca": 253241,
+    "off_ko_webtext": 607629,
+    "off_ko_wiki": 404845
+  },
+  "prompts_gz_bytes": 7740989,
+  "offpolicy_gz_bytes": 6531604
+}

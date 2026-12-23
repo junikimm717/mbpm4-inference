@@ -101,6 +101,10 @@ PROMPTS_S3="${PROMPTS_S3:-$(read_hp prompts_s3 '')}"
 OFFPOLICY_S3="${OFFPOLICY_S3:-$(read_hp offpolicy_s3 '')}"
 ONPOLICY_S3="${ONPOLICY_S3:-$(read_hp onpolicy_s3 '')}"
 ONPOLICY_SAVE_S3="${ONPOLICY_SAVE_S3:-$(read_hp onpolicy_save_s3 '')}"
+REPLAY_ONPOLICY_S3="${REPLAY_ONPOLICY_S3:-$(read_hp replay_onpolicy_s3 '')}"
+REPLAY_TOKENS="${REPLAY_TOKENS:-$(read_hp replay_tokens 0)}"
+NO_BUILTIN_PROMPTS="${NO_BUILTIN_PROMPTS:-$(read_hp no_builtin_prompts 0)}"
+THINKING_RATIO="${THINKING_RATIO:-$(read_hp thinking_ratio 0.60)}"
 ONPOLICY_TOKENS="${ONPOLICY_TOKENS:-$(read_hp onpolicy_tokens 0)}"
 OFFPOLICY_TOKENS="${OFFPOLICY_TOKENS:-$(read_hp offpolicy_tokens 0)}"
 MAX_TOKENS="${MAX_TOKENS:-$(read_hp max_tokens 16000000)}"
@@ -130,7 +134,8 @@ N_GPUS="${N_GPUS:-$(nvidia-smi -L | wc -l)}"
 N_CPUS="$(nproc)"
 
 echo "[config] PIPELINE=$PIPELINE_VERSION N_GPUS=$N_GPUS N_CPUS=$N_CPUS MAX_TOKENS=$MAX_TOKENS VAL_TOKENS=$VAL_TOKENS"
-echo "[config] ONPOLICY_TOKENS=$ONPOLICY_TOKENS OFFPOLICY_TOKENS=$OFFPOLICY_TOKENS BATCH_SEQS=$BATCH_SEQS"
+echo "[config] ONPOLICY_TOKENS=$ONPOLICY_TOKENS OFFPOLICY_TOKENS=$OFFPOLICY_TOKENS REPLAY_TOKENS=$REPLAY_TOKENS BATCH_SEQS=$BATCH_SEQS"
+echo "[config] NO_BUILTIN_PROMPTS=$NO_BUILTIN_PROMPTS THINKING_RATIO=$THINKING_RATIO REPLAY_ONPOLICY_S3=${REPLAY_ONPOLICY_S3:-none}"
 echo "[config] SEQ_LEN=$SEQ_LEN TOP_K=$TOP_K EPOCHS=$EPOCHS MAX_STEPS=$MAX_STEPS BS=$BATCH_SIZE ACCUM=$GRAD_ACCUM LM_CHUNK=$LM_CHUNK_SIZE LR=$LR"
 echo "[config] JSD=$JSD_WEIGHT SAMPLER_BLEND=$SAMPLER_BLEND (k=$SAMPLER_TOP_K,p=$SAMPLER_TOP_P) UNFREEZE_LM_HEAD=$UNFREEZE_LM_HEAD (lr_scale=$LM_HEAD_LR_SCALE)"
 echo "[config] WARM_START_S3=${WARM_START_S3:-none} S3_CKPT_PREFIX=${S3_CKPT_PREFIX:-none}"
@@ -332,9 +337,10 @@ PY
 }
 
 # ----------------------------------------------------------------------------
-# Step 5: Prepare distillation corpus (V2 on-policy + off-policy mix, or V1 off-policy)
+# Step 5: Prepare distillation corpus (V2/V3 on-policy + off-policy + optional replay, or V1)
 # ----------------------------------------------------------------------------
-if [ "$PIPELINE_VERSION" = "v2" ] || [ "${ONPOLICY_TOKENS:-0}" -gt 0 ]; then
+HAS_DUAL_VAL=0
+if [ "$PIPELINE_VERSION" = "v2" ] || [ "$PIPELINE_VERSION" = "v3" ] || [ "${ONPOLICY_TOKENS:-0}" -gt 0 ]; then
   if [ -n "$ONPOLICY_S3" ]; then
     echo "[step 5a/8] Downloading cached on-policy rollouts from $ONPOLICY_S3 ..."
     s3_cp_down "${ONPOLICY_S3%/}/onpolicy_train.jsonl.gz" "$WORK_ROOT/corpus/onpolicy_train.jsonl.gz"
@@ -355,6 +361,9 @@ if [ "$PIPELINE_VERSION" = "v2" ] || [ "${ONPOLICY_TOKENS:-0}" -gt 0 ]; then
       fi
       PROMPTS_ARG=(--prompts-jsonl "$WORK_ROOT/corpus/prompts_pool.jsonl")
     fi
+    if [ "$NO_BUILTIN_PROMPTS" = "1" ] || [ "$NO_BUILTIN_PROMPTS" = "true" ]; then
+      PROMPTS_ARG+=(--no-builtin-prompts)
+    fi
 
     echo "[step 5a/8] Generating on-policy AD-IQ2_XS rollouts (${ONPOLICY_TOKENS} train + ${VAL_TOKENS} val tok) across $N_GPUS GPUs (-np $ONPOLICY_CONCURRENCY)..."
     python3 "$CODE_DIR/generate_onpolicy.py" \
@@ -370,6 +379,7 @@ if [ "$PIPELINE_VERSION" = "v2" ] || [ "${ONPOLICY_TOKENS:-0}" -gt 0 ]; then
       --n-gpus "$N_GPUS" \
       --concurrency-per-gpu "$ONPOLICY_CONCURRENCY" \
       --max-gen-tokens "$ONPOLICY_MAX_GEN" \
+      --thinking-ratio "$THINKING_RATIO" \
       --seed 42
 
     # Immediately persist generated on-policy corpus to S3 so we NEVER lose or re-generate it!
@@ -385,11 +395,26 @@ if [ "$PIPELINE_VERSION" = "v2" ] || [ "${ONPOLICY_TOKENS:-0}" -gt 0 ]; then
     fi
   fi
 
+  # Optional English anchor replay (e.g. V2 on-policy English rollouts + val_en + eval_prompts_en for $0!)
+  REPLAY_TRAIN_FILE=""
+  if [ -n "$REPLAY_ONPOLICY_S3" ]; then
+    echo "[step 5b-replay/8] Downloading anchor replay on-policy corpus from $REPLAY_ONPOLICY_S3 (budget=${REPLAY_TOKENS} tok)..."
+    mkdir -p "$WORK_ROOT/corpus_replay"
+    s3_cp_down "${REPLAY_ONPOLICY_S3%/}/onpolicy_train.jsonl.gz" "$WORK_ROOT/corpus_replay/replay_train.jsonl.gz"
+    s3_cp_down "${REPLAY_ONPOLICY_S3%/}/val.jsonl" "$WORK_ROOT/corpus/val_en.jsonl"
+    s3_cp_down "${REPLAY_ONPOLICY_S3%/}/eval_prompts.jsonl" "$WORK_ROOT/corpus/eval_prompts_en.jsonl"
+    gunzip -f "$WORK_ROOT/corpus_replay/replay_train.jsonl.gz"
+    REPLAY_TRAIN_FILE="$WORK_ROOT/corpus_replay/replay_train.jsonl"
+    HAS_DUAL_VAL=1
+    ls -lh "$REPLAY_TRAIN_FILE" "$WORK_ROOT/corpus/val_en.jsonl" "$WORK_ROOT/corpus/eval_prompts_en.jsonl"
+  fi
+
+  OFF_TRAIN_FILE=""
   if [ "${OFFPOLICY_TOKENS:-0}" -gt 0 ]; then
     mkdir -p "$WORK_ROOT/corpus_offpolicy"
     OFF_OK=0
     if [ -n "$OFFPOLICY_S3" ]; then
-      echo "[step 5b/8] Downloading pre-staged off-policy anchor corpus from $OFFPOLICY_S3 ..."
+      echo "[step 5b/8] Downloading pre-staged off-policy corpus from $OFFPOLICY_S3 ..."
       s3_cp_down "$OFFPOLICY_S3" "$WORK_ROOT/corpus_offpolicy/train.jsonl.gz"
       if [[ "$OFFPOLICY_S3" == *.gz ]]; then
         gunzip -f "$WORK_ROOT/corpus_offpolicy/train.jsonl.gz"
@@ -407,18 +432,25 @@ if [ "$PIPELINE_VERSION" = "v2" ] || [ "${ONPOLICY_TOKENS:-0}" -gt 0 ]; then
           --seed 1042; then
         OFF_OK=1
       else
-        echo "[step 5b/8] WARN: off-policy HF streaming failed; continuing with pure on-policy corpus!" >&2
+        echo "[step 5b/8] WARN: off-policy HF streaming failed; continuing without off-policy!" >&2
       fi
     fi
-
     if [ "$OFF_OK" -eq 1 ] && [ -s "$WORK_ROOT/corpus_offpolicy/train.jsonl" ]; then
-      echo "[step 5c/8] Merging & shuffling on-policy + off-policy train corpus (val stays 100% on-policy)..."
-      python3 - "$WORK_ROOT/corpus/onpolicy_train.jsonl" "$WORK_ROOT/corpus_offpolicy/train.jsonl" \
-        "$WORK_ROOT/corpus/train.jsonl" "$WORK_ROOT/corpus/corpus_stats.json" \
-        "$WORK_ROOT/corpus/onpolicy_stats.json" "$WORK_ROOT/corpus_offpolicy/corpus_stats.json" <<'PY'
+      OFF_TRAIN_FILE="$WORK_ROOT/corpus_offpolicy/train.jsonl"
+    fi
+  fi
+
+  if [ -n "$OFF_TRAIN_FILE" ] || [ -n "$REPLAY_TRAIN_FILE" ]; then
+    echo "[step 5c/8] Merging & shuffling train corpus (on-policy + off-policy + anchor replay)..."
+    python3 - "$WORK_ROOT/corpus/onpolicy_train.jsonl" "${OFF_TRAIN_FILE}" "${REPLAY_TRAIN_FILE}" \
+      "${REPLAY_TOKENS:-0}" "$WORK_ROOT/corpus/train.jsonl" "$WORK_ROOT/corpus/corpus_stats.json" \
+      "$WORK_ROOT/corpus/onpolicy_stats.json" "$WORK_ROOT/corpus_offpolicy/corpus_stats.json" "$PIPELINE_VERSION" <<'PY'
 import json, os, random, sys
 
-on_path, off_path, out_path, stats_out, on_stats_p, off_stats_p = sys.argv[1:7]
+on_path, off_path, replay_path, replay_tok_budget_s, out_path, stats_out, on_stats_p, off_stats_p, pipe_ver = sys.argv[1:10]
+replay_tok_budget = int(replay_tok_budget_s)
+rng = random.Random(42)
+
 lines = []
 n_on = 0
 with open(on_path, "r", encoding="utf-8") as f:
@@ -426,14 +458,34 @@ with open(on_path, "r", encoding="utf-8") as f:
         if line.strip():
             lines.append(line)
             n_on += 1
-n_off = 0
-with open(off_path, "r", encoding="utf-8") as f:
-    for line in f:
-        if line.strip():
-            lines.append(line)
-            n_off += 1
 
-rng = random.Random(42)
+n_off = 0
+if off_path and os.path.exists(off_path):
+    with open(off_path, "r", encoding="utf-8") as f:
+        for line in f:
+            if line.strip():
+                lines.append(line)
+                n_off += 1
+
+n_replay = 0
+replay_toks_used = 0
+if replay_path and os.path.exists(replay_path):
+    r_lines = [l for l in open(replay_path, "r", encoding="utf-8") if l.strip()]
+    rng.shuffle(r_lines)
+    for l in r_lines:
+        if replay_tok_budget > 0 and replay_toks_used >= replay_tok_budget:
+            break
+        try:
+            obj = json.loads(l)
+            dt = int(obj.get("prompt_tokens", 0)) + int(obj.get("completion_tokens", 0))
+            if dt <= 0:
+                dt = max(1, len(obj.get("text", "")) // 4)
+        except Exception:
+            dt = 512
+        lines.append(l)
+        n_replay += 1
+        replay_toks_used += dt
+
 rng.shuffle(lines)
 with open(out_path, "w", encoding="utf-8") as f:
     f.writelines(lines)
@@ -441,21 +493,23 @@ with open(out_path, "w", encoding="utf-8") as f:
 on_stats = json.load(open(on_stats_p)) if os.path.exists(on_stats_p) else {}
 off_stats = json.load(open(off_stats_p)) if os.path.exists(off_stats_p) else {}
 merged = {
-    "pipeline": "v2",
+    "pipeline": pipe_ver,
     "train_docs_total": len(lines),
     "train_docs_onpolicy": n_on,
     "train_docs_offpolicy": n_off,
+    "train_docs_replay": n_replay,
+    "replay_tokens_used": replay_toks_used,
     "onpolicy_stats": on_stats,
     "offpolicy_stats": off_stats,
 }
 with open(stats_out, "w", encoding="utf-8") as f:
     json.dump(merged, f, indent=2)
-print(f"[corpus] merged V2 train.jsonl: {n_on:,} on-policy + {n_off:,} off-policy = {len(lines):,} docs", flush=True)
+print(
+    f"[corpus] merged {pipe_ver} train.jsonl: {n_on:,} on-policy + {n_off:,} off-policy + "
+    f"{n_replay:,} replay ({replay_toks_used:,} tok) = {len(lines):,} docs",
+    flush=True,
+)
 PY
-    else
-      cp -f "$WORK_ROOT/corpus/onpolicy_train.jsonl" "$WORK_ROOT/corpus/train.jsonl"
-      cp -f "$WORK_ROOT/corpus/onpolicy_stats.json" "$WORK_ROOT/corpus/corpus_stats.json" 2>/dev/null || true
-    fi
   else
     cp -f "$WORK_ROOT/corpus/onpolicy_train.jsonl" "$WORK_ROOT/corpus/train.jsonl"
     cp -f "$WORK_ROOT/corpus/onpolicy_stats.json" "$WORK_ROOT/corpus/corpus_stats.json" 2>/dev/null || true
@@ -490,6 +544,25 @@ CUDA_VISIBLE_DEVICES=0 "$TEACHER_BIN" \
   --num-shards 1 \
   --n-gpu-layers 999 \
   --threads 12
+
+if [ "$HAS_DUAL_VAL" -eq 1 ] && [ -s "$WORK_ROOT/corpus/val_en.jsonl" ]; then
+  mkdir -p "$WORK_ROOT/shards_val_en"
+  echo "[step 6/8] Extracting English anchor validation shards (val_en.jsonl, $VAL_SEQS seqs)..."
+  CUDA_VISIBLE_DEVICES=0 "$TEACHER_BIN" \
+    --mode extract \
+    -m "$TARGET_GGUF" \
+    --input-jsonl "$WORK_ROOT/corpus/val_en.jsonl" \
+    --out-dir "$WORK_ROOT/shards_val_en" \
+    --seq-len "$SEQ_LEN" \
+    --top-k "$TOP_K" \
+    --chunk-seqs 256 \
+    --batch-seqs "$BATCH_SEQS" \
+    --max-seqs "$VAL_SEQS" \
+    --shard-idx 0 \
+    --num-shards 1 \
+    --n-gpu-layers 999 \
+    --threads 12
+fi
 
 TOTAL_TRAIN_SEQS=$(( (MAX_TOKENS + SEQ_LEN - 1) / SEQ_LEN ))
 SEQS_PER_SHARD=$(( (TOTAL_TRAIN_SEQS + N_GPUS - 1) / N_GPUS ))
@@ -548,6 +621,9 @@ if [ "$SAVE_EVERY_EVAL" = "1" ] || [ "$SAVE_EVERY_EVAL" = "true" ]; then
 fi
 if [ -n "$S3_CKPT_PREFIX" ]; then
   EXTRA_TRAIN_ARGS+=(--s3-ckpt-prefix "$S3_CKPT_PREFIX")
+fi
+if [ "$HAS_DUAL_VAL" -eq 1 ] && [ -d "$WORK_ROOT/shards_val_en" ]; then
+  EXTRA_TRAIN_ARGS+=(--val-subset "ko=$WORK_ROOT/shards_val" --val-subset "en=$WORK_ROOT/shards_val_en")
 fi
 
 torchrun --standalone --nproc_per_node="$N_GPUS" \
@@ -613,7 +689,49 @@ CUDA_VISIBLE_DEVICES=0 "$TEACHER_BIN" \
   --n-gpu-layers 999 \
   --out "$WORK_ROOT/eval/eval_distilled.json"
 
-# 8b. End-to-end llama-server + bench_spec_fixed.py comparison (think / prose / write at temp 0 & 1)
+# Optional English anchor 40-prompt eval (when dual KO + EN val is active)
+if [ "$HAS_DUAL_VAL" -eq 1 ] && [ -s "$WORK_ROOT/corpus/eval_prompts_en.jsonl" ]; then
+  echo "[step 8/8] Evaluating English anchor 40 prompts (Stock vs Warm-Start vs Distilled)..."
+  CUDA_VISIBLE_DEVICES=0 "$TEACHER_BIN" \
+    --mode eval \
+    -m "$TARGET_GGUF" \
+    -md "$STOCK_MTP_GGUF" \
+    --input-jsonl "$WORK_ROOT/corpus/eval_prompts_en.jsonl" \
+    --n-prompts 40 \
+    --max-tokens 128 \
+    --n-draft 4 \
+    --p-min 0.6 \
+    --n-gpu-layers 999 \
+    --out "$WORK_ROOT/eval/eval_en_stock.json"
+
+  if [ -n "$V1_MTP_GGUF" ] && [ -f "$V1_MTP_GGUF" ]; then
+    CUDA_VISIBLE_DEVICES=0 "$TEACHER_BIN" \
+      --mode eval \
+      -m "$TARGET_GGUF" \
+      -md "$V1_MTP_GGUF" \
+      --input-jsonl "$WORK_ROOT/corpus/eval_prompts_en.jsonl" \
+      --n-prompts 40 \
+      --max-tokens 128 \
+      --n-draft 4 \
+      --p-min 0.6 \
+      --n-gpu-layers 999 \
+      --out "$WORK_ROOT/eval/eval_en_warmstart.json"
+  fi
+
+  CUDA_VISIBLE_DEVICES=0 "$TEACHER_BIN" \
+    --mode eval \
+    -m "$TARGET_GGUF" \
+    -md "$DISTILLED_MTP_GGUF" \
+    --input-jsonl "$WORK_ROOT/corpus/eval_prompts_en.jsonl" \
+    --n-prompts 40 \
+    --max-tokens 128 \
+    --n-draft 4 \
+    --p-min 0.6 \
+    --n-gpu-layers 999 \
+    --out "$WORK_ROOT/eval/eval_en_distilled.json"
+fi
+
+# 8b. End-to-end llama-server + bench_spec_fixed.py + optional bench_translate.py
 if [ -f "$CODE_DIR/bench_spec_fixed.py" ]; then
   BENCH_COPY="$WORK_ROOT/eval/bench_spec_fixed.py"
   cp "$CODE_DIR/bench_spec_fixed.py" "$BENCH_COPY"
@@ -630,6 +748,7 @@ PY
     local label="$1"
     local mtp_file="$2"
     local out_jsonl="$3"
+    local out_tr_json="${4:-}"
     local port=8096
     local srv_log="$WORK_ROOT/eval/server_${label}.log"
 
@@ -668,18 +787,25 @@ PY
         --temps 0.0 1.0 \
         --tasks think prose write \
         --label "$label" | tee "$out_jsonl"
+      if [ -n "$out_tr_json" ] && [ -f "$CODE_DIR/bench_translate.py" ]; then
+        python3 "$CODE_DIR/bench_translate.py" \
+          --url "http://127.0.0.1:${port}" \
+          --label "$label" \
+          --temp 0.7 --top-p 0.8 --thinking off --no-cache --warmup \
+          | tee "$out_tr_json"
+      fi
     fi
 
     kill "$spid" 2>/dev/null || true
     wait "$spid" 2>/dev/null || true
   }
 
-  run_server_bench "stock" "$STOCK_MTP_GGUF" "$WORK_ROOT/eval/bench_stock.jsonl"
+  run_server_bench "stock" "$STOCK_MTP_GGUF" "$WORK_ROOT/eval/bench_stock.jsonl" "$WORK_ROOT/eval/translate_stock.json"
   if [ -n "$V1_MTP_GGUF" ] && [ -f "$V1_MTP_GGUF" ]; then
-    run_server_bench "v1" "$V1_MTP_GGUF" "$WORK_ROOT/eval/bench_v1.jsonl"
-    run_server_bench "v2" "$DISTILLED_MTP_GGUF" "$WORK_ROOT/eval/bench_distilled.jsonl"
+    run_server_bench "warmstart" "$V1_MTP_GGUF" "$WORK_ROOT/eval/bench_v1.jsonl" "$WORK_ROOT/eval/translate_v1.json"
+    run_server_bench "distilled" "$DISTILLED_MTP_GGUF" "$WORK_ROOT/eval/bench_distilled.jsonl" "$WORK_ROOT/eval/translate_distilled.json"
   else
-    run_server_bench "distilled" "$DISTILLED_MTP_GGUF" "$WORK_ROOT/eval/bench_distilled.jsonl"
+    run_server_bench "distilled" "$DISTILLED_MTP_GGUF" "$WORK_ROOT/eval/bench_distilled.jsonl" "$WORK_ROOT/eval/translate_distilled.json"
   fi
 fi
 
@@ -690,7 +816,12 @@ import json, os, sys
 work_root, out_path, pipeline_ver = sys.argv[1], sys.argv[2], sys.argv[3]
 
 def load_json(p):
-    return json.load(open(p)) if os.path.exists(p) else None
+    if not os.path.exists(p):
+        return None
+    try:
+        return json.load(open(p))
+    except Exception:
+        return None
 
 def load_jsonl(p):
     if not os.path.exists(p):
@@ -711,10 +842,16 @@ eval_points = [r for r in train_metrics if r.get("type") == "eval"]
 report = {
     "pipeline_version": pipeline_ver,
     "eval_40prompts_stock": load_json(os.path.join(work_root, "eval/eval_stock.json")),
-    "eval_40prompts_v1": load_json(os.path.join(work_root, "eval/eval_v1.json")),
+    "eval_40prompts_warmstart": load_json(os.path.join(work_root, "eval/eval_v1.json")),
     "eval_40prompts_distilled": load_json(os.path.join(work_root, "eval/eval_distilled.json")),
+    "eval_40prompts_en_stock": load_json(os.path.join(work_root, "eval/eval_en_stock.json")),
+    "eval_40prompts_en_warmstart": load_json(os.path.join(work_root, "eval/eval_en_warmstart.json")),
+    "eval_40prompts_en_distilled": load_json(os.path.join(work_root, "eval/eval_en_distilled.json")),
+    "translate_bench_stock": load_json(os.path.join(work_root, "eval/translate_stock.json")),
+    "translate_bench_warmstart": load_json(os.path.join(work_root, "eval/translate_v1.json")),
+    "translate_bench_distilled": load_json(os.path.join(work_root, "eval/translate_distilled.json")),
     "server_bench_stock": load_jsonl(os.path.join(work_root, "eval/bench_stock.jsonl")),
-    "server_bench_v1": load_jsonl(os.path.join(work_root, "eval/bench_v1.jsonl")),
+    "server_bench_warmstart": load_jsonl(os.path.join(work_root, "eval/bench_v1.jsonl")),
     "server_bench_distilled": load_jsonl(os.path.join(work_root, "eval/bench_distilled.jsonl")),
     "val_baseline_step0": eval_points[0] if eval_points else None,
     "val_final": eval_points[-1] if eval_points else None,
@@ -723,17 +860,18 @@ report = {
 }
 
 with open(out_path, "w") as f:
-    json.dump(report, f, indent=2)
+    json.dump(report, f, indent=2, ensure_ascii=False)
 print("[report] wrote", out_path)
 summary = {
-    "40p_stock_greedy": (report["eval_40prompts_stock"] or {}).get("greedy"),
-    "40p_v1_greedy": (report["eval_40prompts_v1"] or {}).get("greedy"),
-    "40p_distilled_greedy": (report["eval_40prompts_distilled"] or {}).get("greedy"),
-    "40p_stock_prob": (report["eval_40prompts_stock"] or {}).get("probabilistic"),
-    "40p_v1_prob": (report["eval_40prompts_v1"] or {}).get("probabilistic"),
-    "40p_distilled_prob": (report["eval_40prompts_distilled"] or {}).get("probabilistic"),
+    "40p_primary_stock_prob": (report["eval_40prompts_stock"] or {}).get("probabilistic"),
+    "40p_primary_warmstart_prob": (report["eval_40prompts_warmstart"] or {}).get("probabilistic"),
+    "40p_primary_distilled_prob": (report["eval_40prompts_distilled"] or {}).get("probabilistic"),
+    "40p_en_warmstart_prob": (report["eval_40prompts_en_warmstart"] or {}).get("probabilistic"),
+    "40p_en_distilled_prob": (report["eval_40prompts_en_distilled"] or {}).get("probabilistic"),
+    "translate_warmstart": (report["translate_bench_warmstart"] or {}).get("by_dst"),
+    "translate_distilled": (report["translate_bench_distilled"] or {}).get("by_dst"),
 }
-print(json.dumps({k: v for k, v in summary.items() if v is not None}, indent=2))
+print(json.dumps({k: v for k, v in summary.items() if v is not None}, indent=2, ensure_ascii=False))
 PY
 
 # ----------------------------------------------------------------------------

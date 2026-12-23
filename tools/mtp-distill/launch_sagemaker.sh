@@ -27,6 +27,10 @@ PROMPTS_S3=""
 OFFPOLICY_S3=""
 ONPOLICY_S3=""
 ONPOLICY_SAVE_S3=""
+REPLAY_ONPOLICY_S3=""
+REPLAY_TOKENS=0
+NO_BUILTIN_PROMPTS=0
+THINKING_RATIO="0.60"
 ONPOLICY_CONCURRENCY=24
 ONPOLICY_TOKENS=0
 OFFPOLICY_TOKENS=0
@@ -83,6 +87,41 @@ while [ $# -gt 0 ]; do
       EVAL_EVERY=100
       shift
       ;;
+    --v3-ko)
+      PIPELINE_VERSION="v3"
+      JOB_NAME="qwen4-mtp-distill-v3-ko-${TS}"
+      VOLUME_GB=900
+      MAX_RUNTIME_SEC=25200
+      WARM_START_S3="s3://${BUCKET}/warm-start/mtp-v2-Q8_0.gguf"
+      PROMPTS_S3="s3://${BUCKET}/datasets/v3-ko-inputs/ko_prompts_pool.jsonl.gz"
+      OFFPOLICY_S3="s3://${BUCKET}/datasets/v3-ko-inputs/ko_offpolicy_train.jsonl.gz"
+      REPLAY_ONPOLICY_S3="s3://${BUCKET}/datasets/onpolicy-v2"
+      REPLAY_TOKENS=10000000
+      ONPOLICY_SAVE_S3="s3://${BUCKET}/datasets/onpolicy-v3-ko"
+      NO_BUILTIN_PROMPTS=1
+      THINKING_RATIO="0.50"
+      ONPOLICY_CONCURRENCY=24
+      ONPOLICY_TOKENS=14000000
+      OFFPOLICY_TOKENS=4000000
+      MAX_TOKENS=28000000
+      VAL_TOKENS=300000
+      BATCH_SEQS=4
+      BATCH_SIZE=4
+      GRAD_ACCUM=2
+      LM_CHUNK_SIZE=384
+      LR="3.5e-5"
+      EPOCHS=2
+      MAX_STEPS=2600
+      UNFREEZE_LM_HEAD=0
+      LM_HEAD_LR_SCALE="0.25"
+      JSD_WEIGHT="0.35"
+      SAMPLER_BLEND="0.65"
+      SAMPLER_TOP_K=20
+      SAMPLER_TOP_P="0.95"
+      SAVE_EVERY_EVAL=1
+      EVAL_EVERY=150
+      shift
+      ;;
     --smoke-test)
       JOB_NAME="qwen4-mtp-smoke-${TS}"
       MAX_TOKENS=2000000
@@ -104,6 +143,10 @@ while [ $# -gt 0 ]; do
     --offpolicy-s3)     OFFPOLICY_S3="$2"; shift 2 ;;
     --onpolicy-s3)      ONPOLICY_S3="$2"; shift 2 ;;
     --onpolicy-save-s3) ONPOLICY_SAVE_S3="$2"; shift 2 ;;
+    --replay-onpolicy-s3) REPLAY_ONPOLICY_S3="$2"; shift 2 ;;
+    --replay-tokens)    REPLAY_TOKENS="$2"; shift 2 ;;
+    --no-builtin-prompts) NO_BUILTIN_PROMPTS="$2"; shift 2 ;;
+    --thinking-ratio)   THINKING_RATIO="$2"; shift 2 ;;
     --onpolicy-concurrency) ONPOLICY_CONCURRENCY="$2"; shift 2 ;;
     --onpolicy-tokens)  ONPOLICY_TOKENS="$2"; shift 2 ;;
     --offpolicy-tokens) OFFPOLICY_TOKENS="$2"; shift 2 ;;
@@ -135,7 +178,7 @@ while [ $# -gt 0 ]; do
   esac
 done
 
-if [ "$PIPELINE_VERSION" = "v2" ] && [ -z "$S3_CKPT_PREFIX" ]; then
+if { [ "$PIPELINE_VERSION" = "v2" ] || [ "$PIPELINE_VERSION" = "v3" ]; } && [ -z "$S3_CKPT_PREFIX" ]; then
   S3_CKPT_PREFIX="s3://${BUCKET}/checkpoints/${JOB_NAME}"
 fi
 
@@ -153,6 +196,7 @@ REQUIRED_FILES=(
   "$SCRIPT_DIR/sagemaker_entry.sh"
   "$REPO_ROOT/config.env"
   "$REPO_ROOT/scripts/bench_spec_fixed.py"
+  "$REPO_ROOT/bench/translate/bench_translate.py"
 )
 for f in "${REQUIRED_FILES[@]}"; do
   if [ ! -f "$f" ]; then
@@ -176,6 +220,7 @@ cp "$SCRIPT_DIR/entry.py" \
    "$SCRIPT_DIR/sagemaker_entry.sh" \
    "$REPO_ROOT/config.env" \
    "$REPO_ROOT/scripts/bench_spec_fixed.py" \
+   "$REPO_ROOT/bench/translate/bench_translate.py" \
    "$STAGE_DIR/"
 
 chmod +x "$STAGE_DIR/entry.py" "$STAGE_DIR/sagemaker_entry.sh" "$STAGE_DIR/build_extractor.sh" "$STAGE_DIR/generate_onpolicy.py"
@@ -194,7 +239,8 @@ tar -C "$STAGE_DIR" -czf "$TAR_LOCAL" \
   train_mtp.py \
   sagemaker_entry.sh \
   config.env \
-  bench_spec_fixed.py
+  bench_spec_fixed.py \
+  bench_translate.py
 
 S3_CODE_URI="s3://${BUCKET}/code/${TAR_NAME}"
 S3_OUT_URI="s3://${BUCKET}/output/"
@@ -219,6 +265,9 @@ hp = {
     "onpolicy_concurrency": "${ONPOLICY_CONCURRENCY}",
     "onpolicy_tokens": "${ONPOLICY_TOKENS}",
     "offpolicy_tokens": "${OFFPOLICY_TOKENS}",
+    "replay_tokens": "${REPLAY_TOKENS}",
+    "no_builtin_prompts": "${NO_BUILTIN_PROMPTS}",
+    "thinking_ratio": "${THINKING_RATIO}",
     "max_tokens": "${MAX_TOKENS}",
     "val_tokens": "${VAL_TOKENS}",
     "batch_seqs": "${BATCH_SEQS}",
@@ -247,6 +296,8 @@ if "${ONPOLICY_S3}":
     hp["onpolicy_s3"] = "${ONPOLICY_S3}"
 if "${ONPOLICY_SAVE_S3}":
     hp["onpolicy_save_s3"] = "${ONPOLICY_SAVE_S3}"
+if "${REPLAY_ONPOLICY_S3}":
+    hp["replay_onpolicy_s3"] = "${REPLAY_ONPOLICY_S3}"
 if "${S3_CKPT_PREFIX}":
     hp["s3_ckpt_prefix"] = "${S3_CKPT_PREFIX}"
 print(json.dumps(hp, indent=2))

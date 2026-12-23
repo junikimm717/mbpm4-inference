@@ -900,6 +900,7 @@ def main() -> None:
     ap.add_argument("--mtp-gguf", type=str, default="", help="Template MTP GGUF (mtp-Qwen4-35B-A3B-Q8_0.gguf)")
     ap.add_argument("--train-dir", type=str, default="", help="Directory of training teacher shards")
     ap.add_argument("--val-dir", type=str, default="", help="Directory of validation teacher shards")
+    ap.add_argument("--val-subset", action="append", default=[], help="Named validation shard dir (NAME=DIR, repeatable) for per-domain metrics")
     ap.add_argument("--out-gguf", type=str, default="mtp-Qwen4-35B-A3B-AD-IQ2_XS-Q8_0.gguf", help="Output distilled GGUF path")
     ap.add_argument("--work-dir", type=str, default="./train_work", help="Checkpoints & metrics log directory")
     ap.add_argument("--epochs", type=int, default=2, help="Number of epochs over training shards (default: 2)")
@@ -1049,11 +1050,38 @@ def main() -> None:
     train_ds = TeacherShardDataset(args.train_dir, max_seqs=args.max_train_seqs)
     val_ds = TeacherShardDataset(args.val_dir, max_seqs=args.max_val_seqs) if args.val_dir else None
 
+    val_subset_loaders: Dict[str, DataLoader] = {}
+    for spec in args.val_subset:
+        if "=" not in spec:
+            raise ValueError(f"Invalid --val-subset {spec!r}; expected NAME=DIR")
+        sub_name, sub_dir = spec.split("=", 1)
+        sub_ds = TeacherShardDataset(sub_dir, max_seqs=args.max_val_seqs)
+        sub_sampler = (
+            DistributedSampler(sub_ds, num_replicas=world_size, rank=rank, shuffle=False, drop_last=False)
+            if world_size > 1
+            else None
+        )
+        val_subset_loaders[sub_name] = DataLoader(
+            sub_ds,
+            batch_size=args.batch_size,
+            shuffle=False,
+            sampler=sub_sampler,
+            num_workers=min(2, args.num_workers),
+            pin_memory=(device.type == "cuda"),
+            drop_last=False,
+        )
+
     if is_main(rank):
+        sub_info = (
+            " | val_subsets: " + ", ".join(f"{k}={len(dl.dataset):,}" for k, dl in val_subset_loaders.items())
+            if val_subset_loaders
+            else ""
+        )
         print(
             f"[train] train_ds: {len(train_ds):,} seqs (seq_len={train_ds.seq_len}, "
             f"{len(train_ds) * train_ds.seq_len / 1e6:.2f}M tok, top_k={train_ds.top_k})"
-            + (f" | val_ds: {len(val_ds):,} seqs" if val_ds else " | val_ds: none"),
+            + (f" | val_ds: {len(val_ds):,} seqs" if val_ds else " | val_ds: none")
+            + sub_info,
             flush=True,
         )
 
@@ -1183,35 +1211,91 @@ def main() -> None:
             _s3_upload(best_gguf_live_path, "best_mtp_latest.gguf")
             _s3_upload(metrics_path, "train_metrics.jsonl")
 
+    def run_all_evals() -> Optional[Dict[str, object]]:
+        if val_subset_loaders:
+            subsets_res: Dict[str, Dict[str, object]] = {}
+            for sub_name, sub_loader in val_subset_loaders.items():
+                subsets_res[sub_name] = evaluate(
+                    model, raw_mtp, sub_loader, device, use_amp, args.K,
+                    step_weights, args.h_loss_weight, args.lm_chunk_size, world_size,
+                    jsd_weight=args.jsd_weight,
+                    sampler_top_k=args.sampler_top_k,
+                    sampler_top_p=args.sampler_top_p,
+                    sampler_blend=args.sampler_blend,
+                )
+            vals = list(subsets_res.values())
+            n_sub = float(len(vals))
+            combined: Dict[str, object] = {
+                "weighted_ce": round(sum(float(v["weighted_ce"]) for v in vals) / n_sub, 5),
+                "weighted_jsd": round(sum(float(v["weighted_jsd"]) for v in vals) / n_sub, 5),
+                "weighted_kl": round(sum(float(v["weighted_kl"]) for v in vals) / n_sub, 5),
+                "weighted_loss": round(sum(float(v["weighted_loss"]) for v in vals) / n_sub, 5),
+                "mean_top1_pct": round(sum(float(v["mean_top1_pct"]) for v in vals) / n_sub, 2),
+                "tvd_accept_pct": round(sum(float(v["tvd_accept_pct"]) for v in vals) / n_sub, 2),
+                "expected_greedy_accept": round(sum(float(v["expected_greedy_accept"]) for v in vals) / n_sub, 4),
+                "expected_tvd_accept": round(sum(float(v["expected_tvd_accept"]) for v in vals) / n_sub, 4),
+                "subsets": subsets_res,
+            }
+            return combined
+        if val_loader is not None:
+            return evaluate(
+                model, raw_mtp, val_loader, device, use_amp, args.K,
+                step_weights, args.h_loss_weight, args.lm_chunk_size, world_size,
+                jsd_weight=args.jsd_weight,
+                sampler_top_k=args.sampler_top_k,
+                sampler_top_p=args.sampler_top_p,
+                sampler_blend=args.sampler_blend,
+            )
+        return None
+
+    def print_eval_summary(tag: str, val_res: Dict[str, object], dt_sec: float) -> None:
+        if not is_main(rank):
+            return
+        if "subsets" in val_res and isinstance(val_res["subsets"], dict):
+            print(
+                f"[eval {tag}] COMBINED w_loss={val_res['weighted_loss']:.4f} w_kl={val_res['weighted_kl']:.4f} "
+                f"w_jsd={val_res['weighted_jsd']:.4f} mean_t1={val_res['mean_top1_pct']:.2f}% "
+                f"tvd_acc={val_res['tvd_accept_pct']:.2f}% exp_tvd={val_res['expected_tvd_accept']:.3f} ({dt_sec:.1f}s)",
+                flush=True,
+            )
+            for sname, sres in val_res["subsets"].items():
+                k_str = " ".join(
+                    f"k{p['k']}:t1={p['top1_pct']:.1f}%/tvd={p['tvd_accept_pct']:.1f}%/kl={p['kl_approx']:.3f}"
+                    for p in sres["per_k"]
+                )
+                print(
+                    f"  [{sname}] w_loss={sres['weighted_loss']:.4f} w_kl={sres['weighted_kl']:.4f} "
+                    f"w_jsd={sres['weighted_jsd']:.4f} mean_t1={sres['mean_top1_pct']:.2f}% "
+                    f"tvd_acc={sres['tvd_accept_pct']:.2f}% exp_tvd={sres['expected_tvd_accept']:.3f} | {k_str}",
+                    flush=True,
+                )
+        else:
+            k_str = " ".join(
+                f"k{p['k']}:t1={p['top1_pct']:.1f}%/tvd={p['tvd_accept_pct']:.1f}%/kl={p['kl_approx']:.3f}"
+                for p in val_res["per_k"]  # type: ignore[index]
+            )
+            print(
+                f"[eval {tag}] w_loss={val_res['weighted_loss']:.4f} w_kl={val_res['weighted_kl']:.4f} "
+                f"w_jsd={val_res['weighted_jsd']:.4f} mean_t1={val_res['mean_top1_pct']:.2f}% "
+                f"tvd_acc={val_res['tvd_accept_pct']:.2f}% exp_tvd={val_res['expected_tvd_accept']:.3f} | "
+                f"{k_str} ({dt_sec:.1f}s)",
+                flush=True,
+            )
+
     best_val_loss = float("inf")
     best_step = 0
+    has_val = (val_loader is not None) or bool(val_subset_loaders)
 
     # Step 0 baseline evaluation (init MTP before any gradient step!)
-    if val_loader is not None:
+    if has_val:
         t_ev = time.time()
-        val0 = evaluate(
-            model, raw_mtp, val_loader, device, use_amp, args.K,
-            step_weights, args.h_loss_weight, args.lm_chunk_size, world_size,
-            jsd_weight=args.jsd_weight,
-            sampler_top_k=args.sampler_top_k,
-            sampler_top_p=args.sampler_top_p,
-            sampler_blend=args.sampler_blend,
-        )
+        val0 = run_all_evals()
+        assert val0 is not None
         best_val_loss = float(val0["weighted_loss"])
         best_step = 0
         save_best_trainable(val0, step=0, export_live=False)
+        print_eval_summary("step 0 (INIT BASELINE)", val0, time.time() - t_ev)
         if is_main(rank):
-            k_str = " ".join(
-                f"k{p['k']}:t1={p['top1_pct']:.1f}%/tvd={p['tvd_accept_pct']:.1f}%/kl={p['kl_approx']:.3f}"
-                for p in val0["per_k"]  # type: ignore[index]
-            )
-            print(
-                f"[eval step 0 (INIT BASELINE)] w_loss={val0['weighted_loss']:.4f} w_kl={val0['weighted_kl']:.4f} "
-                f"w_jsd={val0['weighted_jsd']:.4f} mean_t1={val0['mean_top1_pct']:.2f}% "
-                f"tvd_acc={val0['tvd_accept_pct']:.2f}% exp_tvd={val0['expected_tvd_accept']:.3f} | "
-                f"{k_str} ({time.time() - t_ev:.1f}s)",
-                flush=True,
-            )
             log_record({"type": "eval", "step": 0, "baseline": True, **val0})
 
     # Main training loop
@@ -1325,16 +1409,10 @@ def main() -> None:
                 t_log = time.time()
 
             # Periodic validation
-            if val_loader is not None and (global_step % args.eval_every == 0 or global_step == total_steps):
+            if has_val and (global_step % args.eval_every == 0 or global_step == total_steps):
                 t_ev = time.time()
-                val_res = evaluate(
-                    model, raw_mtp, val_loader, device, use_amp, args.K,
-                    step_weights, args.h_loss_weight, args.lm_chunk_size, world_size,
-                    jsd_weight=args.jsd_weight,
-                    sampler_top_k=args.sampler_top_k,
-                    sampler_top_p=args.sampler_top_p,
-                    sampler_blend=args.sampler_blend,
-                )
+                val_res = run_all_evals()
+                assert val_res is not None
                 is_best = float(val_res["weighted_loss"]) < best_val_loss
                 if is_best:
                     best_val_loss = float(val_res["weighted_loss"])
@@ -1342,19 +1420,12 @@ def main() -> None:
                     save_best_trainable(val_res, step=global_step, export_live=args.save_every_eval)
                 elif args.save_every_eval and is_main(rank):
                     _s3_upload(metrics_path, "train_metrics.jsonl")
+                print_eval_summary(
+                    f"step {global_step:4d}{' *BEST*' if is_best else ''}",
+                    val_res,
+                    time.time() - t_ev,
+                )
                 if is_main(rank):
-                    k_str = " ".join(
-                        f"k{p['k']}:t1={p['top1_pct']:.1f}%/tvd={p['tvd_accept_pct']:.1f}%/kl={p['kl_approx']:.3f}"
-                        for p in val_res["per_k"]  # type: ignore[index]
-                    )
-                    print(
-                        f"[eval step {global_step:4d}{' *BEST*' if is_best else ''}] "
-                        f"w_loss={val_res['weighted_loss']:.4f} w_kl={val_res['weighted_kl']:.4f} "
-                        f"w_jsd={val_res['weighted_jsd']:.4f} mean_t1={val_res['mean_top1_pct']:.2f}% "
-                        f"tvd_acc={val_res['tvd_accept_pct']:.2f}% exp_tvd={val_res['expected_tvd_accept']:.3f} | "
-                        f"{k_str} ({time.time() - t_ev:.1f}s)",
-                        flush=True,
-                    )
                     log_record({"type": "eval", "step": global_step, "is_best": is_best, **val_res})
 
         if stop_training:

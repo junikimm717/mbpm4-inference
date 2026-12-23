@@ -1,0 +1,14 @@
+{"label": "v3ko", "task": "think", "temp": 0.0, "prompt_n": 68, "pp_tps": 198.5, "gen": 512, "tg_tps": 103.8, "draft_n": 346, "accepted": 284, "accept_rate": 0.821}
+{"label": "v3ko", "task": "prose", "temp": 0.0, "prompt_n": 56, "pp_tps": 227.3, "gen": 512, "tg_tps": 108.7, "draft_n": 367, "accepted": 301, "accept_rate": 0.82}
+{"label": "v3ko", "task": "write", "temp": 0.0, "prompt_n": 52, "pp_tps": 225.8, "gen": 512, "tg_tps": 130.4, "draft_n": 404, "accepted": 356, "accept_rate": 0.881}
+{"label": "v3ko", "task": "think", "temp": 1.0, "prompt_n": 68, "pp_tps": 277.2, "gen": 512, "tg_tps": 91.0, "draft_n": 334, "accepted": 235, "accept_rate": 0.704}
+{"label": "v3ko", "task": "prose", "temp": 1.0, "prompt_n": 56, "pp_tps": 244.4, "gen": 512, "tg_tps": 90.7, "draft_n": 432, "accepted": 262, "accept_rate": 0.606}
+{"label": "v3ko", "task": "write", "temp": 1.0, "prompt_n": 52, "pp_tps": 235.6, "gen": 512, "tg_tps": 105.9, "draft_n": 512, "accepted": 329, "accept_rate": 0.643}
+{"label": "v3ko", "main_tg_tps": 105.1, "mean_tg_tps": 105.1}
+{"label": "v3ko", "task": "think", "temp": 0.0, "prompt_n": 68, "pp_tps": 198.4, "gen": 512, "tg_tps": 104.1, "draft_n": 346, "accepted": 284, "accept_rate": 0.821}
+{"label": "v3ko", "task": "prose", "temp": 0.0, "prompt_n": 56, "pp_tps": 236.8, "gen": 512, "tg_tps": 108.4, "draft_n": 367, "accepted": 301, "accept_rate": 0.82}
+{"label": "v3ko", "task": "write", "temp": 0.0, "prompt_n": 52, "pp_tps": 206.7, "gen": 512, "tg_tps": 129.9, "draft_n": 404, "accepted": 356, "accept_rate": 0.881}
+{"label": "v3ko", "task": "think", "temp": 1.0, "prompt_n": 68, "pp_tps": 282.3, "gen": 512, "tg_tps": 91.1, "draft_n": 334, "accepted": 235, "accept_rate": 0.704}
+{"label": "v3ko", "task": "prose", "temp": 1.0, "prompt_n": 56, "pp_tps": 247.3, "gen": 512, "tg_tps": 90.9, "draft_n": 432, "accepted": 262, "accept_rate": 0.606}
+{"label": "v3ko", "task": "write", "temp": 1.0, "prompt_n": 52, "pp_tps": 236.9, "gen": 512, "tg_tps": 106.0, "draft_n": 512, "accepted": 329, "accept_rate": 0.643}
+{"label": "v3ko", "main_tg_tps": 105.1, "mean_tg_tps": 105.1}

@@ -1,5 +1,5 @@
 # Reproducible local inference stack: llama.cpp (pinned) + Qwen4-35B-A3B Uncensored GGUF (pinned).
-.PHONY: all deps build model serve bench pi clean
+.PHONY: all deps build model serve translate bench pi clean
 all: deps build model
 
 deps:
@@ -14,6 +14,9 @@ model:
 
 serve:
 	./scripts/serve.sh
+
+translate:
+	PROFILE=translate ./scripts/serve.sh
 
 bench:
 	./scripts/bench.sh

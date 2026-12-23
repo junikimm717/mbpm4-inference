@@ -1,0 +1,108 @@
+From de75d0dcfca442c91aacfe88aec385e2ad7a81c8 Mon Sep 17 00:00:00 2001
+From: Juni Kim <junikimm717@gmail.com>
+Date: Tue, 22 Dec 2026 18:50:34 -0500
+Subject: [PATCH] metal/server : short-prompt TTFT (128-tok GDN_CONV,
+ HC_POST_NORM, host tok_embd, skip-end-ckpt)
+
+---
+ ggml/src/ggml-metal/ggml-metal-fusion.cpp | 20 +++++++++++++++-----
+ src/llama-graph.cpp                       |  2 +-
+ tools/server/server-context.cpp           |  8 +++++++-
+ 3 files changed, 23 insertions(+), 7 deletions(-)
+
+diff --git a/ggml/src/ggml-metal/ggml-metal-fusion.cpp b/ggml/src/ggml-metal/ggml-metal-fusion.cpp
+index 59fd313..36dd7f7 100644
+--- a/ggml/src/ggml-metal/ggml-metal-fusion.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-fusion.cpp
+@@ -509,9 +509,13 @@ static bool ggml_metal_fusion_check_hc_post_norm(
+     const int64_t n_embd = res->ne[0];
+     const int64_t nt     = res->ne[2];
+ 
++    static const int64_t hc_post_max_nt = [] {
++        const char * env = getenv("GGML_METAL_HC_POST_NORM_MAX_NT");
++        return env && *env ? (int64_t) std::max(0, atoi(env)) : (int64_t) 128;
++    }();
+     // one float4 per thread, one threadgroup per stream and token; decode / spec-decode verify only, a
+     // prompt batch keeps the existing kernels (it measured ~2% slower at pp1024)
+-    if (n_embd % 4 != 0 || n_embd/4 > 1024 || res->ne[1] != 4 || res->ne[3] != 1 || nt > 8) {
++    if (n_embd % 4 != 0 || n_embd/4 > 1024 || res->ne[1] != 4 || res->ne[3] != 1 || nt > hc_post_max_nt) {
+         return false;
+     }
+ 
+@@ -651,7 +655,13 @@ static bool ggml_metal_fusion_check_hc_pre_up(
+ // ---- qwen4exp / qwen3.5 gated delta net ----------------------------------------
+ 
+ // the GDN conv prologue fusion walks the tokens of a sequence in one simdgroup, so it is for decode / verify batches
+-#define GGML_METAL_GDN_CONV_MAX_NT 16
++static int64_t ggml_metal_gdn_conv_max_nt() {
++    static const int64_t val = [] {
++        const char * env = getenv("GGML_METAL_GDN_CONV_MAX_NT");
++        return env && *env ? (int64_t) std::max(0, atoi(env)) : (int64_t) 128;
++    }();
++    return val;
++}
+ 
+ // GDN_GATE keeps 2 floats per token in threadgroup memory
+ #define GGML_METAL_GDN_GATE_MAX_NT 1024
+@@ -768,7 +778,7 @@ static bool ggml_metal_fusion_check_gdn_conv(
+         st->nb[0] != sizeof(float) || st->nb[1] != 3*sizeof(float) ||
+         xt->ne[0] != nt || xt->ne[1] != nch || xt->ne[2] != ns || xt->ne[3] != 1 ||
+         xt->nb[1] != sizeof(float) || xt->nb[0] % 16 != 0 || xt->nb[2] % 16 != 0 ||
+-        nt < 1 || nt > GGML_METAL_GDN_CONV_MAX_NT || nch % 128 != 0 || cat->ne[3] != 1 || !ggml_is_contiguous(cat)) {
++        nt < 1 || nt > ggml_metal_gdn_conv_max_nt() || nch % 128 != 0 || cat->ne[3] != 1 || !ggml_is_contiguous(cat)) {
+         return false;
+     }
+ 
+@@ -853,7 +863,7 @@ static bool ggml_metal_fusion_check_gdn_conv_cols(
+     if (cols->type != GGML_TYPE_F32 || cols->ne[3] != 1 || cols->nb[0] != sizeof(float) ||
+         cols->nb[1] % 16 != 0 || cols->nb[2] % 16 != 0 ||
+         cont->ne[0] != nt + 3 || cont->ne[1] != nch || cont->ne[2] != ns || cont->ne[3] != 1 ||
+-        nt < 1 || nt > GGML_METAL_GDN_CONV_MAX_NT || nch % 128 != 0) {
++        nt < 1 || nt > ggml_metal_gdn_conv_max_nt() || nch % 128 != 0) {
+         return false;
+     }
+ 
+@@ -1102,7 +1112,7 @@ static bool ggml_metal_fusion_check_gdn_conv_hist(
+         x->type != GGML_TYPE_F32 || x->ne[0] != nch || x->ne[2] != ns || x->ne[3] != 1 ||
+         x->nb[0] != sizeof(float) || x->nb[1] % 16 != 0 || x->nb[2] % 16 != 0 ||
+         cat->ne[0] != nch || cat->ne[1] != 3 + nt || cat->ne[2] != ns || cat->ne[3] != 1 || !ggml_is_contiguous(cat) ||
+-        nt < 1 || nt > GGML_METAL_GDN_CONV_MAX_NT || nch % 128 != 0) {
++        nt < 1 || nt > ggml_metal_gdn_conv_max_nt() || nch % 128 != 0) {
+         return false;
+     }
+ 
+diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
+index c398772..55656c3 100644
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -143,7 +143,7 @@ bool llm_graph_can_host_tok_embd(const ggml_tensor * tok_embd, int64_t n_embd, i
+     static const int64_t max_tokens = [] {
+         const char * env = std::getenv("LLAMA_HOST_TOK_EMBD_MAX_TOKENS");
+         if (env == nullptr || *env == '\0') {
+-            return (int64_t) 16;
++            return (int64_t) 128;
+         }
+         return std::max<int64_t>(0, std::atoll(env));
+     }();
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index ddc5e65..4f23ab9 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -4853,7 +4853,13 @@ private:
+                         //  - 4 + n_ubatch
+                         //  - 4
+                         // ref: https://github.com/ggml-org/llama.cpp/pull/20288
+-                        if (do_checkpoint) {
++                        // LLAMA_SERVER_SKIP_END_CHECKPOINT=1 skips this -4 split (keeps system/user-start checkpoints,
++                        // avoiding a full second forward pass on short single-turn prompts like translation).
++                        static const bool skip_end_ckpt = [] {
++                            const char * env = std::getenv("LLAMA_SERVER_SKIP_END_CHECKPOINT");
++                            return env != nullptr && *env != '\0' && std::atoi(env) != 0;
++                        }();
++                        if (do_checkpoint && !skip_end_ckpt) {
+                             static const int checkpoint_offsets[] = {4 + n_ubatch, 4};
+ 
+                             bool should_break = false;
+-- 
+2.50.1 (Apple Git-155)
+
