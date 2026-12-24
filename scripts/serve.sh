@@ -33,9 +33,11 @@ MTP_PATH="${MTP_PATH:-$MTP_DEFAULT}"
 
 case "$PROFILE" in
   fast)
-    # Approximate 1-bit LM-head prefilter, exact rescoring of top 1024 (PR #34304 + 0025 + 0029 Q1_0 LUT). Unset to disable.
+    # Approximate 1-bit LM-head prefilter (Hadamard-512 rotated Q1_0), exact rescoring of top 1024, shared with MTP draft (0005 + 0025 + 0029 + 0049).
     export LLAMA_OUTPUT_SHORTLIST_K=${LLAMA_OUTPUT_SHORTLIST_K:-1024}
     export LLAMA_OUTPUT_SHORTLIST_MAX_TOKENS=${LLAMA_OUTPUT_SHORTLIST_MAX_TOKENS:-8}
+    export LLAMA_OUTPUT_SHORTLIST_HADAMARD=${LLAMA_OUTPUT_SHORTLIST_HADAMARD:-512}
+    export LLAMA_MTP_SHARE_OUTPUT=${LLAMA_MTP_SHARE_OUTPUT:-1}
     MODEL_TAGS="${MODEL_TAGS:-model=${DISPLAY_NAME},profile=agent,label=Agent,thinking}"
     SPEC=(-md "$MTP_PATH" --spec-type draft-mtp,ngram-sam
           --spec-draft-n-max "${DRAFT_N_MAX:-4}" --spec-draft-p-min "${DRAFT_P_MIN:-0.6}"
@@ -50,10 +52,12 @@ case "$PROFILE" in
     export LLAMA_QWEN4_PLE_CACHE_MIB=${LLAMA_QWEN4_PLE_CACHE_MIB:-1024}
     export LLAMA_OUTPUT_SHORTLIST_K=${LLAMA_OUTPUT_SHORTLIST_K:-1024}
     export LLAMA_OUTPUT_SHORTLIST_MAX_TOKENS=${LLAMA_OUTPUT_SHORTLIST_MAX_TOKENS:-8}
+    export LLAMA_OUTPUT_SHORTLIST_HADAMARD=${LLAMA_OUTPUT_SHORTLIST_HADAMARD:-512}
+    export LLAMA_MTP_SHARE_OUTPUT=${LLAMA_MTP_SHARE_OUTPUT:-1}
     export LLAMA_SERVER_SKIP_END_CHECKPOINT=${LLAMA_SERVER_SKIP_END_CHECKPOINT:-1}
     MODEL_TAGS="${MODEL_TAGS:-model=${DISPLAY_NAME},profile=translate,label=Translate,ui=translate,langs=en|ko|es,no-thinking}"
     SPEC=(-md "$MTP_PATH" --spec-type draft-mtp,ngram-sam
-          --spec-draft-n-max "${DRAFT_N_MAX:-4}" --spec-draft-p-min "${DRAFT_P_MIN:-0.5}"
+          --spec-draft-n-max "${DRAFT_N_MAX:-4}" --spec-draft-p-min "${DRAFT_P_MIN:-0.6}"
           --spec-draft-sampling "${DRAFT_SAMPLING:-probabilistic}"
           --spec-ngram-sam-n-match 16 --spec-ngram-sam-n-min 24 --spec-ngram-sam-n-max 48)
     MODE_ARGS=(--reasoning off --reasoning-effort off --reasoning-budget 0

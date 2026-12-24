@@ -1,0 +1,6 @@
+| model                          |       size |     params | backend    | threads |  fa |            test |                  t/s |
+| ------------------------------ | ---------: | ---------: | ---------- | ------: | --: | --------------: | -------------------: |
+| qwen4exp 35B.A3B IQ2_XS - 2.3125 bpw |  22.56 GiB |    56.38 B | MTL,BLAS   |      10 |   1 |             pp1 |          5.91 ± 0.05 |
+| qwen4exp 35B.A3B IQ2_XS - 2.3125 bpw |  22.56 GiB |    56.38 B | MTL,BLAS   |      10 |   1 |             pp5 |         29.46 ± 0.13 |
+
+build: e922afc (1)

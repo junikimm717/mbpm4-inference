@@ -58,12 +58,11 @@ patches/README.md (one row per shipped patch, with kill switches).
   time inside fused packs (the "184 µs router top-k" was really the expert gate/up kernel). Use it for
   attribution only; confirm with end-to-end timings or a knockout (make a kernel return early, time the step).
 
-## Current numbers (2026-12-23, shipped = series 0001–0048 + V2/V3-KO on-policy distilled AD-IQ2_XS MTP heads)
-Short-ctx `main_tg_tps` ≈ **106.4** (peak **107.0**; `bench/w4-ship44-ab` `105.85 → 106.40`, `T=0` `110.48 → 111.53`,
-`write@0` `128.1`, `edit` `196.9`; `0048` `ngram-sam` `edit@1` `186.6 → 196.0–199.4` [+5–7%], accept `81.6% → 91.3–92.4%`, ~50 KB RAM; `bench/mtp-distill-v2-ab` `100.70 stock → 102.87 v1 → 105.63 v2`, +18.7% over 0026).
-Translate (`PROFILE=translate`, `0047` + V3-KO MTP head, `bench/mtp-distill-v3-ko/m4pro-ab`, 2 interleaved rounds):
-median TTFT **`161.6 ms`** (down from `196.6 ms` pre-0047), total median **`485.8 ms`** (down from `2,351 ms` thinking baseline),
-decode **`98.3 t/s`** (`+5.6%` vs V2; **KO `80.6 → 90.0 t/s` [+11.7%]**, **EN `111.9 → 120.5 t/s` [+7.7%]**, **para `92.8 → 100.5 t/s` [+8.4%]**);
+## Current numbers (2026-12-24, shipped = series 0001–0049 + V2/V3-KO on-policy distilled AD-IQ2_XS MTP heads)
+Short-ctx `main_tg_tps` ≈ **106.4–107.5** (peak **107.0+**; `0049` Hadamard-512 `Q1_0` shortlist + shared MTP `Q6_K` `output.weight` `bench/ship49-ab` `+1.10 tok/s` 2/2 [`prose@1` `89.5 → 95.2` (+6.4%, accept `67.9% → 74.7%`), `write@1` `104.3 → 109.7` (+5.1%, accept `73.8% → 76.1%`), **−587 MiB wired RAM**]; `bench/w4-ship44-ab` `105.85 → 106.40`, `T=0` `110.48 → 111.53`, `write@0` `128.1`, `edit` `196.9`; `0048` `ngram-sam` `edit@1` `186.6 → 196.0–199.4` [+5–7%], accept `81.6% → 91.3–92.4%`, ~50 KB RAM; `bench/mtp-distill-v2-ab` `100.70 stock → 102.87 v1 → 105.63 v2`, +18.7% over 0026).
+Translate (`PROFILE=translate`, `0047–0049` + V3-KO MTP head + `p_min=0.6`, `bench/ship49-ab`, 2 interleaved rounds):
+decode **`93.3 → 99.5 t/s`** (`+6.6%`; **KO `85.7 → 92.5 t/s` [+7.9%], accept `48.9% → 65.0%` [+16.1 pp], KO mean total −140 ms**),
+median total **`479.4 ms`** (mean **`533.8 ms`**, down from `595.6 ms` pre-0049 and `2,351 ms` thinking baseline), `18/18` exact match at `hdmd=512` (fixes raw-`Q1_0` Korean outlier corruption);
 `MTP_TRANSLATE_FILE` (`...-v3-ko.gguf`, HF `junikimm717/Qwen4-35B-A3B-Uncensored-AD-IQ2_XS-MTP-GGUF`) is default for `PROFILE=translate`.
 Deep-ctx 4.5K–9K (`bench/pi-ship46-ab`, 2 interleaved rounds, 0045+0046): **`96.04 → 102.65 tok/s`** (+6.61 / +6.9%;
 `4.5K T0` `105.05 → 106.80` bit-identical `594f25c0235b`, `4.5K T1` `93.60 → 96.50`, `9.0K T0` `89.45 → 104.65` via Metal `KV_ROWS`).

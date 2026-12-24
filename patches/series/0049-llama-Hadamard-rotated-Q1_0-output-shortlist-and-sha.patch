@@ -1,0 +1,335 @@
+From 5b9545a52eecfe5af940ec0117e22cf41bb0f3ec Mon Sep 17 00:00:00 2001
+From: Juni Kim <junikimm717@gmail.com>
+Date: Thu, 24 Dec 2026 14:49:41 -0500
+Subject: [PATCH] llama : Hadamard-rotated Q1_0 output shortlist and shared
+ target output.weight for qwen4exp MTP
+
+---
+ src/llama-context.cpp   | 30 +++++++++++++++++---
+ src/llama-graph.cpp     | 30 +++++++++++++++++---
+ src/llama-graph.h       |  4 ++-
+ src/llama-model.cpp     | 63 +++++++++++++++++++++++++++++++++++++++--
+ src/llama-model.h       |  2 ++
+ src/models/qwen4exp.cpp | 29 ++++++++++++++++---
+ 6 files changed, 142 insertions(+), 16 deletions(-)
+
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index 2a956bb..a25c4de 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -247,6 +247,21 @@ llama_context::llama_context(
+     // kept for every architecture, cparams.ctx_other only for the ones that read the parent's state
+     ctx_parent = params.ctx_other;
+ 
++    if (model.arch == LLM_ARCH_QWEN4EXP && params.ctx_other != nullptr) {
++        static const bool share_out = []() {
++            const char * v = std::getenv("LLAMA_MTP_SHARE_OUTPUT");
++            return v && v[0] != '\0' && std::strcmp(v, "0") != 0;
++        }();
++        if (share_out || model.output == nullptr) {
++            const llama_model * tgt_m = llama_get_model(params.ctx_other);
++            if (tgt_m && tgt_m->output) {
++                LLAMA_LOG_INFO("%s: sharing target output.weight (%s, K=%d, hdmd=%d) with qwen4exp MTP draft\n",
++                        __func__, ggml_type_name(tgt_m->output->type),
++                        tgt_m->output_shortlist_k, tgt_m->output_q1_0_hdmd);
++            }
++        }
++    }
++
+     // TODO: more generic
+     if (model.arch == LLM_ARCH_GEMMA4_ASSISTANT) {
+         if (params.ctx_other == nullptr) {
+@@ -1513,7 +1528,10 @@ int32_t llama_context::get_logits_shortlist_ith(int32_t i, const float ** out_lo
+ }
+ 
+ int32_t llama_context::get_logits_shortlist_k() const {
+-    return llama_target_shortlist_sample_enabled() ? model.output_shortlist_k : 0;
++    const int32_t k = model.output_shortlist_k > 0
++        ? model.output_shortlist_k
++        : (ctx_parent ? ctx_parent->model.output_shortlist_k : 0);
++    return llama_target_shortlist_sample_enabled() ? k : 0;
+ }
+ 
+ void llama_context::set_logits_shortlist_only(bool value) {
+@@ -3293,7 +3311,10 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
+     size_t backend_token_count = 0;
+     size_t embd_layer_inp_float_count = 0;
+ 
+-    const int32_t n_sl_k = (has_logits && llama_target_shortlist_sample_enabled()) ? model.output_shortlist_k : 0;
++    const int32_t eff_sl_k = model.output_shortlist_k > 0
++        ? model.output_shortlist_k
++        : (ctx_parent ? ctx_parent->model.output_shortlist_k : 0);
++    const int32_t n_sl_k = (has_logits && llama_target_shortlist_sample_enabled()) ? eff_sl_k : 0;
+     logits_sl_k = n_sl_k;
+ 
+     logits.size        = has_logits     ? n_vocab*n_outputs_max     : 0;
+@@ -3771,8 +3792,9 @@ llm_graph_params llama_context::graph_params(
+             const llama_memory_context_i * mctx,
+                           llm_graph_type   gtype) const {
+     return {
+-        /*.model       =*/ &model,
+-        /*.cparams     =*/ cparams,
++        /*.model        =*/ &model,
++        /*.model_parent =*/ ctx_parent ? &ctx_parent->model : nullptr,
++        /*.cparams      =*/ cparams,
+         /*.ubatch      =*/ ubatch,
+         /*.gtype       =*/ gtype,
+         /*.sched       =*/ sched.get(),
+diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
+index 55656c3..fb48704 100644
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -1888,6 +1888,7 @@ void llm_graph_result::set_params(const llm_graph_params & params) {
+ 
+ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
+     model            (*params.model),
++    model_parent     (params.model_parent),
+     hparams          (model.hparams),
+     cparams          (params.cparams),
+     ubatch           (params.ubatch),
+@@ -2044,9 +2045,27 @@ ggml_tensor * llm_graph_context::build_lora_mm(
+     // a Hadamard-folded weight reads the transformed input; a LoRA delta lives in the primal basis and reads `cur`
+     ggml_tensor * cur_mm = build_hadamard_input(w, cur);
+ 
++    // Optionally share target's output.weight and Q1_0 shortlist table with the draft/MTP model
++    const llama_model * sl_model = &model;
++    if (model_parent != nullptr && (w == model.output || w == model_parent->output)) {
++        static const bool share_out = []() {
++            const char * v = std::getenv("LLAMA_MTP_SHARE_OUTPUT");
++            return v && v[0] != '\0' && std::strcmp(v, "0") != 0;
++        }();
++        if (share_out || model.output == nullptr) {
++            const llama_model * tgt_m = model_parent;
++            if (tgt_m != nullptr && tgt_m->output != nullptr &&
++                    (w == nullptr || (tgt_m->output->ne[0] == w->ne[0] && tgt_m->output->ne[1] == w->ne[1])) &&
++                    tgt_m->output->ne[0] == cur_mm->ne[0]) {
++                w = tgt_m->output;
++                sl_model = tgt_m;
++            }
++        }
++    }
++
+     // 2-stage output shortlist: coarse Q1_0 scan -> top-K -> exact rescore of K rows -> scatter
+-    if (w == model.output && model.output_q1_0 != nullptr && model.output_shortlist_k > 0 &&
+-            cur_mm->ne[1] >= 1 && cur_mm->ne[1] <= model.output_shortlist_max_tokens && ggml_n_dims(cur_mm) <= 2 &&
++    if (w == sl_model->output && sl_model->output_q1_0 != nullptr && sl_model->output_shortlist_k > 0 &&
++            cur_mm->ne[1] >= 1 && cur_mm->ne[1] <= sl_model->output_shortlist_max_tokens && ggml_n_dims(cur_mm) <= 2 &&
+             get_weight_scale(w) == nullptr && get_input_scale(w) == nullptr) {
+         bool has_lora = false;
+         for (const auto & lora : *loras) {
+@@ -2057,10 +2076,13 @@ ggml_tensor * llm_graph_context::build_lora_mm(
+         }
+         if (!has_lora) {
+             // one shortlist per token: the verify batch of spec decoding gets the same 2-stage scan as a single token
+-            const int64_t k = model.output_shortlist_k;
++            const int64_t k = sl_model->output_shortlist_k;
+             const int64_t n_vocab = w->ne[1];
+             const int64_t n_tok = cur_mm->ne[1];
+-            ggml_tensor * approx = ggml_mul_mat(ctx0, model.output_q1_0, cur_mm);              // [n_vocab, n_tok]
++            ggml_tensor * cur_q1 = sl_model->output_q1_0_rot != nullptr
++                ? llama_mul_mat_hadamard(ctx0, cur_mm, sl_model->output_q1_0_rot)
++                : cur_mm;
++            ggml_tensor * approx = ggml_mul_mat(ctx0, sl_model->output_q1_0, cur_q1);         // [n_vocab, n_tok]
+             ggml_tensor * top_idx = ggml_top_k(ctx0, approx, (int) k);                         // [k, n_tok]
+             ggml_tensor * out_3d = ggml_view_3d(ctx0, w, w->ne[0], 1, n_vocab, w->nb[1], w->nb[1], 0);
+             ggml_tensor * cur_3d = ggml_reshape_3d(ctx0, cur_mm, cur_mm->ne[0], 1, n_tok);
+diff --git a/src/llama-graph.h b/src/llama-graph.h
+index 34f1b76..c87d334 100644
+--- a/src/llama-graph.h
++++ b/src/llama-graph.h
+@@ -901,7 +901,8 @@ using llm_graph_cb = std::function<void(const llama_ubatch & ubatch, ggml_tensor
+ class llm_graph_result;
+ 
+ struct llm_graph_params {
+-    const llama_model * model = nullptr;
++    const llama_model * model        = nullptr;
++    const llama_model * model_parent = nullptr;
+ 
+     llama_cparams cparams;
+ 
+@@ -1155,6 +1156,7 @@ struct llm_graph_amax_src1 {
+ 
+ struct llm_graph_context {
+     const llama_model & model;
++    const llama_model * model_parent;
+ 
+     const llama_hparams & hparams;
+     const llama_cparams & cparams;
+diff --git a/src/llama-model.cpp b/src/llama-model.cpp
+index 5cc4b53..179913d 100644
+--- a/src/llama-model.cpp
++++ b/src/llama-model.cpp
+@@ -2241,6 +2241,37 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+                 ggml_quantize_init(GGML_TYPE_Q1_0);
+ 
+                 const int n_threads = std::max(1, std::min(8, (int) std::thread::hardware_concurrency()));
++                int32_t h_blk = 0;
++                if (const char * env_h = std::getenv("LLAMA_OUTPUT_SHORTLIST_HADAMARD")) {
++                    const int32_t hv = std::atoi(env_h);
++                    if (hv >= 64 && hv <= 2048 && (hv & (hv - 1)) == 0 && (n_embd % hv) == 0) {
++                        h_blk = hv;
++                    }
++                }
++
++                auto fwht_row = [h_blk, n_embd](float * row) {
++                    if (h_blk <= 0) {
++                        return;
++                    }
++                    const float inv = 1.0f / std::sqrt((float) h_blk);
++                    for (int64_t b = 0; b < n_embd; b += h_blk) {
++                        float * x = row + b;
++                        for (int32_t len = 1; len < h_blk; len <<= 1) {
++                            for (int32_t i = 0; i < h_blk; i += (len << 1)) {
++                                for (int32_t j = 0; j < len; ++j) {
++                                    const float u = x[i + j];
++                                    const float v = x[i + j + len];
++                                    x[i + j]       = u + v;
++                                    x[i + j + len] = u - v;
++                                }
++                            }
++                        }
++                        for (int32_t i = 0; i < h_blk; ++i) {
++                            x[i] *= inv;
++                        }
++                    }
++                };
++
+                 std::vector<std::thread> threads;
+                 threads.reserve(n_threads);
+                 for (int t = 0; t < n_threads; ++t) {
+@@ -2250,6 +2281,9 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+                         std::vector<float> row_f32((size_t) n_embd);
+                         for (int64_t r = r0; r < r1; ++r) {
+                             traits->to_float(src_raw.data() + (size_t) r * src_rb, row_f32.data(), n_embd);
++                            if (h_blk > 0) {
++                                fwht_row(row_f32.data());
++                            }
+                             ggml_quantize_chunk(GGML_TYPE_Q1_0, row_f32.data(),
+                                     dst_raw.data() + (size_t) r * dst_rb, 0, 1, n_embd, nullptr);
+                         }
+@@ -2259,16 +2293,39 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+                     th.join();
+                 }
+ 
+-                ggml_init_params q1_params = { ggml_tensor_overhead() * 4, nullptr, true };
++                ggml_init_params q1_params = { ggml_tensor_overhead() * 8, nullptr, true };
+                 ggml_context_ptr q1_ctx(ggml_init(q1_params));
+                 ggml_tensor * q1_t = ggml_new_tensor_2d(q1_ctx.get(), GGML_TYPE_Q1_0, n_embd, n_vocab);
+                 ggml_set_name(q1_t, "output.weight.q1_0");
++                ggml_tensor * rot_t = nullptr;
++                if (h_blk > 0) {
++                    rot_t = ggml_new_tensor_2d(q1_ctx.get(), GGML_TYPE_F32, h_blk, h_blk);
++                    ggml_set_name(rot_t, "output.weight.q1_0.rot");
++                }
+ 
+                 ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(output->buffer);
+                 ggml_backend_buffer_ptr q1_buf(ggml_backend_alloc_ctx_tensors_from_buft(q1_ctx.get(), buft));
+                 if (q1_buf) {
+                     ggml_backend_tensor_set(q1_t, dst_raw.data(), 0, dst_raw.size());
++                    if (rot_t != nullptr) {
++                        std::vector<float> hdata((size_t) h_blk * h_blk);
++                        const float scale = 1.0f / std::sqrt((float) h_blk);
++                        for (int32_t row = 0; row < h_blk; ++row) {
++                            for (int32_t col = 0; col < h_blk; ++col) {
++                                uint32_t parity = (uint32_t) (row & col);
++                                parity ^= parity >> 16;
++                                parity ^= parity >> 8;
++                                parity ^= parity >> 4;
++                                parity ^= parity >> 2;
++                                parity ^= parity >> 1;
++                                hdata[(size_t) row * h_blk + col] = (parity & 1) ? -scale : scale;
++                            }
++                        }
++                        ggml_backend_tensor_set(rot_t, hdata.data(), 0, hdata.size() * sizeof(float));
++                    }
+                     output_q1_0 = q1_t;
++                    output_q1_0_rot = rot_t;
++                    output_q1_0_hdmd = h_blk;
+                     output_shortlist_k = (int32_t) k;
+                     if (const char * env_m = std::getenv("LLAMA_OUTPUT_SHORTLIST_MAX_TOKENS")) {
+                         output_shortlist_max_tokens = std::max(1, std::atoi(env_m));
+@@ -2278,8 +2335,8 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+                     bufs.push_back(std::move(q1_buf));
+                     pimpl->ctxs_bufs.emplace_back(std::move(q1_ctx), std::move(bufs));
+ 
+-                    LLAMA_LOG_INFO("%s: built Q1_0 output shortlist table (K=%d, %.1f MiB) in %.2f s\n",
+-                            __func__, output_shortlist_k, (double) dst_raw.size() / (1024.0 * 1024.0),
++                    LLAMA_LOG_INFO("%s: built Q1_0 output shortlist table (K=%d, hdmd=%d, %.1f MiB) in %.2f s\n",
++                            __func__, output_shortlist_k, output_q1_0_hdmd, (double) dst_raw.size() / (1024.0 * 1024.0),
+                             (ggml_time_us() - t_start) / 1e6);
+                 }
+             }
+diff --git a/src/llama-model.h b/src/llama-model.h
+index 0a7fa96..186474f 100644
+--- a/src/llama-model.h
++++ b/src/llama-model.h
+@@ -860,10 +860,12 @@ struct llama_model {
+     struct ggml_tensor * output_norm_b   = nullptr;
+     struct ggml_tensor * output          = nullptr;
+     struct ggml_tensor * output_q1_0     = nullptr;
++    struct ggml_tensor * output_q1_0_rot = nullptr;
+     struct ggml_tensor * output_b        = nullptr;
+     struct ggml_tensor * output_norm_enc = nullptr;
+ 
+     int32_t output_shortlist_k = 0;
++    int32_t output_q1_0_hdmd   = 0;
+     // largest batch (tokens with logits) that uses the shortlist, LLAMA_OUTPUT_SHORTLIST_MAX_TOKENS (default 1 = single token; 8 also shortlists spec-decode verify batches, +0.3% in bench/topk, within noise)
+     int32_t output_shortlist_max_tokens = 1;
+ 
+diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
+index 45e336c..5cd4cc9 100644
+--- a/src/models/qwen4exp.cpp
++++ b/src/models/qwen4exp.cpp
+@@ -216,8 +216,13 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
+     hc_head_up   = create_tensor(tn(LLM_TENSOR_HC_HEAD_UP,   "weight"), { hc_lr, hc_dim }, trunk_flags);
+ 
+     if (has_lm_head()) {
+-        output = create_tensor(tn(LLM_TENSOR_OUTPUT, "weight"), { n_embd, n_vocab }, TENSOR_NOT_REQUIRED);
+-        if (output == NULL) {
++        static const bool share_mtp_output = []() {
++            const char * v = std::getenv("LLAMA_MTP_SHARE_OUTPUT");
++            return v && v[0] != '\0' && std::strcmp(v, "0") != 0;
++        }();
++        const int out_flags = (share_mtp_output && (trunk_flags & TENSOR_NOT_REQUIRED)) ? (TENSOR_NOT_REQUIRED | TENSOR_SKIP) : TENSOR_NOT_REQUIRED;
++        output = create_tensor(tn(LLM_TENSOR_OUTPUT, "weight"), { n_embd, n_vocab }, out_flags);
++        if (output == NULL && !(out_flags & TENSOR_SKIP)) {
+             output = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), { n_embd, n_vocab }, TENSOR_DUPLICATED);
+         }
+     }
+@@ -652,7 +657,15 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
+     cb(cur, "result_norm", -1);
+     res->t_embd = cur;
+ 
+-    cur = build_lora_mm(model.output, cur);
++    ggml_tensor * w_out = model.output;
++    if (w_out == nullptr && model_parent != nullptr) {
++        w_out = model_parent->output;
++    }
++    if (w_out == nullptr) {
++        // memory-fitting pass (ctx_parent not bound yet); target already accounts for output.weight
++        return;
++    }
++    cur = build_lora_mm(w_out, cur);
+     cb(cur, "result_output", -1);
+     res->t_logits = cur;
+ }
+@@ -777,7 +790,15 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
+     cb(cur, "result_norm", -1);
+     res->t_embd = cur;
+ 
+-    cur = build_lora_mm(model.output, cur);
++    ggml_tensor * w_out = model.output;
++    if (w_out == nullptr && model_parent != nullptr) {
++        w_out = model_parent->output;
++    }
++    if (w_out == nullptr) {
++        // memory-fitting pass (ctx_parent not bound yet); target already accounts for output.weight
++        return;
++    }
++    cur = build_lora_mm(w_out, cur);
+     cb(cur, "result_output", -1);
+     res->t_logits = cur;
+ }
+-- 
+2.50.1 (Apple Git-155)
+
