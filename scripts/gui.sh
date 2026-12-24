@@ -38,7 +38,7 @@ if [[ ! -f "$ROOT/chat-agent/dist/index.html" ]] || [[ -n "$(find "$ROOT/chat-ag
   npm --prefix "$ROOT/chat-agent" run build
 fi
 
-echo "chat-agent starting on :$PORT  (upstream: ${UPSTREAM:-auto :8080,:8081})"
+echo "chat-agent starting on :$PORT  (upstream: ${UPSTREAM:-http://127.0.0.1:8080/v1})"
 GUI_PORT="$PORT" GUI_UPSTREAM="$UPSTREAM" GUI_MODEL="$MODEL" \
   node "$ROOT/chat-agent/server/index.mjs" "$PORT" &
 

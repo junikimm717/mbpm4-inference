@@ -1,5 +1,6 @@
-# Reproducible local inference stack: llama.cpp (pinned) + Qwen4-35B-A3B Uncensored GGUF (pinned).
-.PHONY: all deps build model serve translate bench pi clean
+# Local Qwen4-35B-A3B stack (M4 Pro, 24 GB).
+.PHONY: all deps build model serve translate gui stop pi bench clean
+
 all: deps build model
 
 deps:
@@ -18,11 +19,19 @@ serve:
 translate:
 	PROFILE=translate ./scripts/serve.sh
 
-bench:
-	./scripts/bench.sh
+gui:
+	./scripts/gui.sh
+
+stop:
+	@pkill -f "vendor/llama.cpp/build/bin/llama-server" 2>/dev/null || true
+	@pkill -f "chat-agent/server/index.mjs" 2>/dev/null || true
+	@echo "Stopped local llama-server and chat-agent (if running)."
 
 pi:
 	./scripts/pi.sh $(PI_ARGS)
+
+bench:
+	./scripts/bench.sh
 
 clean:
 	rm -rf vendor/llama.cpp/build

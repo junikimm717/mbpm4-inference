@@ -39,7 +39,7 @@ export function parseUpstreams(env = process.env) {
     ? env.GUI_UPSTREAMS.split(",").map((s) => s.trim()).filter(Boolean)
     : env.GUI_UPSTREAM
       ? [env.GUI_UPSTREAM.trim()]
-      : ["http://127.0.0.1:8080/v1", "http://127.0.0.1:8081/v1"];
+      : ["http://127.0.0.1:8080/v1"];
   return raw.map((u) => u.replace(/\/+$/, ""));
 }
 

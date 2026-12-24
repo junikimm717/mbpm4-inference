@@ -1,0 +1,994 @@
+From aab3485cafa63221d581c61995c1bf6b1e2c1b42 Mon Sep 17 00:00:00 2001
+From: Juni Kim <junikimm717@gmail.com>
+Date: Thu, 24 Dec 2026 15:37:33 -0500
+Subject: [PATCH] metal : recorded encoder replay cache, deferred UMA
+ readbacks, and zero-byte copy sync fix
+
+1. Recorded compute-encoder replay cache (GGML_METAL_REPLAY_CACHE=0 to disable):
+   Records the 6 ggml_metal_encoder_* calls into compact chunks with batched
+   setBuffers:offsets:withRange: and redundant setPipeline elision. Splits graph
+   hashing into CB0 (~24 nodes, <0.5 us) + deferred rest verification after CB0
+   commit, and coalesces TARGET replay into 3 CBs (cb0 -> 256 -> rest), cutting
+   TARGET mtl_encode 1,834 -> 496 us and DRAFT mtl_encode 77 -> 34 us.
+2. Zero-byte split-input copy early return (ggml-backend.cpp):
+   Returns immediately when ggml_nbytes(input) == 0 instead of falling through
+   to ggml_backend_synchronize (eliminates 404/419 TARGET pre-encode 101 us
+   mtl_wait stalls caused by 0-byte rs_s_copy views flushing staged writes).
+3. Deferred UMA shared-buffer readbacks (GGML_METAL_UMA_RD=0 to disable) and
+   ggml_metal_event_record fix:
+   Defers shared-buffer get_tensor_async to CPU memcpy after GPU completion in
+   ggml_metal_synchronize (falling back to blit CB if another mutating GPU op
+   is queued first), and preserves pending UMA readbacks + ev_done fast signal
+   in ggml_metal_event_record (eliminates 1,506 -> 0 gpu_rd blit CBs).
+
+Measured (2-round interleaved A/B, bench/ship50-ab, bit-identical greedy bdb8a6d235a9):
+- GPU busy: 94.77% -> 95.73-95.94% (idle 1,814 -> 1,422-1,499 us/step)
+- PROFILE=fast: main_tg_tps 98.00 -> 99.10 (+1.10 / +1.12%, 2/2; T=0 +1.6-2.1%)
+- PROFILE=translate: decode 94.45 -> 95.95 (+1.50 / +1.59%, 2/2), med total 494.9 -> 484.0 ms (-10.9 ms)
+---
+ ggml/src/ggml-backend.cpp                |   4 +-
+ ggml/src/ggml-metal/ggml-metal-context.m | 418 +++++++++++++++++++++--
+ ggml/src/ggml-metal/ggml-metal-device.h  |  14 +
+ ggml/src/ggml-metal/ggml-metal-device.m  | 287 +++++++++++++++-
+ 4 files changed, 696 insertions(+), 27 deletions(-)
+
+diff --git a/ggml/src/ggml-backend.cpp b/ggml/src/ggml-backend.cpp
+index 4fce106..e5e879d 100644
+--- a/ggml/src/ggml-backend.cpp
++++ b/ggml/src/ggml-backend.cpp
+@@ -2258,6 +2258,9 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
+     const int split_backend_id = split->backend_id;
+     ggml_backend_t split_backend = sched->backends[split_backend_id];
+     struct ggml_tensor * input = split->inputs[input_id].tensor;
++    if (ggml_nbytes(input) == 0) {
++        return false;
++    }
+     ggml_backend_t input_backend = ggml_backend_sched_get_tensor_backend(sched, input);
+     struct ggml_tensor * input_cpy = ggml_backend_sched_split_input_copy(sched, split, input_id);
+ 
+@@ -2282,7 +2285,6 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
+     }
+ 
+     if (input->flags & GGML_TENSOR_FLAG_INPUT) {
+-        // inputs from the user must be copied immediately to prevent the user overwriting the data before the copy is done
+         if (sched->events[split_backend_id][sched->cur_copy] != NULL) {
+             ggml_backend_event_synchronize(sched->events[split_backend_id][sched->cur_copy]);
+         } else {
+diff --git a/ggml/src/ggml-metal/ggml-metal-context.m b/ggml/src/ggml-metal/ggml-metal-context.m
+index 72ac432..2a662f0 100644
+--- a/ggml/src/ggml-metal/ggml-metal-context.m
++++ b/ggml/src/ggml-metal/ggml-metal-context.m
+@@ -32,6 +32,35 @@
+     size_t        size;
+ };
+ 
++struct ggml_metal_pending_rd {
++    id<MTLBuffer> src_buf;
++    size_t        src_off;
++    void *        dst_ptr;
++    size_t        size;
++};
++
++#define GGML_METAL_REPLAY_CACHE_MAX 32
++
++struct ggml_metal_replay_plan {
++    struct ggml_cgraph * gf;
++    int      n_nodes;
++    int      n_leafs;
++    int      c0_nodes; // nodes in chunk 0 (hashed on critical path before CB 0 commit)
++    uint64_t c0_h0;
++    uint64_t c0_h1;
++    uint64_t rest_h0;  // nodes [c0_nodes, n_nodes) (verified AFTER CB 0 is committed!)
++    uint64_t rest_h1;
++    uint64_t buf_gen;
++    uint64_t lru;
++    bool     use_concurrency;
++    int      cb0_nodes;
++
++    ggml_metal_replay_chunk_t * chunks;
++    int * chunk_nodes;
++    int   n_chunks;
++    int   cap_chunks;
++};
++
+ struct ggml_metal {
+     char name[128];
+ 
+@@ -85,7 +114,14 @@
+     // the last command buffer queued into the Metal queue with operations relevant to the current Metal backend
+     id<MTLCommandBuffer> cmd_buf_last;
+ 
+-    // coalesced output-extraction readbacks: pending get_tensor_async blits accumulate in this one command buffer until it is flushed (committed) by ggml_metal_flush_readbacks; see that function for the rationale
++    // coalesced output-extraction readbacks: with GGML_METAL_UMA_RD (default 1), shared UMA readbacks are
++    // deferred as CPU memcpys executed immediately after GPU completion inside ggml_metal_synchronize, avoiding
++    // temporary MTLBuffers, separate blit command buffers, and CB-to-CB gaps. If another GPU op is submitted
++    // before synchronize, pending_rds are flushed via cmd_buf_rd to preserve program order.
++    bool                           use_uma_rd;
++    struct ggml_metal_pending_rd * pending_rds;
++    int                            n_pending_rd;
++    int                            cap_pending_rd;
+     id<MTLCommandBuffer>      cmd_buf_rd;
+     id<MTLBlitCommandEncoder> enc_rd;
+ 
+@@ -119,6 +155,13 @@
+     ggml_abort_callback abort_callback;
+     void *              abort_callback_data;
+ 
++    // recorded compute-encoder replay cache for cached n=1 graphs (GGML_METAL_REPLAY_CACHE=0 disables)
++    bool use_replay_cache;
++    struct ggml_metal_replay_plan replay_cache[GGML_METAL_REPLAY_CACHE_MAX];
++    int      replay_count;
++    uint64_t replay_lru;
++    uint64_t replay_buf_gen;
++
+     // error state - set when a command buffer fails during synchronize
+     // once set, graph_compute will return GGML_STATUS_FAILED until the backend is recreated
+     bool has_error;
+@@ -204,6 +247,14 @@ ggml_metal_t ggml_metal_init(ggml_metal_device_t dev) {
+             const char * val = getenv("GGML_METAL_UNRETAINED_WR");
+             res->use_unretained_wr = (val && *val != '\0') ? (atoi(val) != 0) : true;
+         }
++        {
++            const char * val = getenv("GGML_METAL_UMA_RD");
++            res->use_uma_rd = (val && *val != '\0') ? (atoi(val) != 0) : true;
++        }
++        {
++            const char * val = getenv("GGML_METAL_REPLAY_CACHE");
++            res->use_replay_cache = (val && *val != '\0') ? (atoi(val) != 0) : true;
++        }
+ 
+         res->finfo = ggml_metal_device_get_fusion_info(dev);
+         if (ggml_metal_fusion_info_stats(res->finfo)) {
+@@ -216,6 +267,8 @@ ggml_metal_t ggml_metal_init(ggml_metal_device_t dev) {
+         GGML_LOG_INFO("%s: use graph optimize = %s\n", __func__, res->use_graph_optimize ? "true" : "false");
+         GGML_LOG_INFO("%s: early cb0 nodes    = %d (min_nodes = %d)\n", __func__, res->cb0_nodes, res->cb0_min_nodes);
+         GGML_LOG_INFO("%s: unretained wr fold = %s\n", __func__, res->use_unretained_wr  ? "true" : "false");
++        GGML_LOG_INFO("%s: uma deferred rd    = %s\n", __func__, res->use_uma_rd         ? "true" : "false");
++        GGML_LOG_INFO("%s: replay cache       = %s\n", __func__, res->use_replay_cache   ? "true" : "false");
+ 
+         res->capture_compute = 0;
+         res->capture_started = false;
+@@ -269,7 +322,60 @@ ggml_metal_t ggml_metal_init(ggml_metal_device_t dev) {
+ static void ggml_metal_flush_writes(ggml_metal_t ctx, bool signal_done);
+ static void ggml_metal_encode_pending_writes_on_cb(ggml_metal_t ctx, id<MTLCommandBuffer> cmd_buf);
+ 
++static void ggml_metal_replay_plan_clear(struct ggml_metal_replay_plan * p) {
++    for (int i = 0; i < p->n_chunks; ++i) {
++        ggml_metal_replay_chunk_free(p->chunks[i]);
++    }
++    free(p->chunks);
++    free(p->chunk_nodes);
++    memset(p, 0, sizeof(*p));
++}
++
++static void ggml_metal_replay_cache_clear(ggml_metal_t ctx) {
++    for (int i = 0; i < ctx->replay_count; ++i) {
++        ggml_metal_replay_plan_clear(&ctx->replay_cache[i]);
++    }
++    ctx->replay_count = 0;
++}
++
++static inline uint64_t ggml_metal_mix64(uint64_t h, uint64_t v) {
++    h ^= v + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
++    return h;
++}
++
++static void ggml_metal_graph_sig_range(const struct ggml_cgraph * gf, int i0, int i1, uint64_t * out_h0, uint64_t * out_h1) {
++    uint64_t h0 = 0x243f6a8885a308d3ULL ^ ((uint64_t) (i1 - i0) << 32) ^ (uint64_t) gf->n_leafs;
++    uint64_t h1 = 0x13198a2e03707344ULL ^ (uintptr_t) gf ^ ((uint64_t) i0 << 17);
++    for (int i = i0; i < i1; ++i) {
++        const struct ggml_tensor * t = gf->nodes[i];
++        const uint64_t meta = (uint64_t) (uint32_t) t->op |
++                              ((uint64_t) (uint16_t) t->type << 32) |
++                              ((uint64_t) (uint16_t) t->flags << 48);
++        h0 = ggml_metal_mix64(h0, (uintptr_t) t->data ^ meta);
++        h1 = ggml_metal_mix64(h1, ((uint64_t) t->ne[0] ^ ((uint64_t) t->ne[1] << 21) ^ ((uint64_t) t->ne[2] << 42)) ^
++                                  ((uint64_t) t->nb[1] ^ ((uint64_t) t->nb[2] << 17)));
++        if (t->op != GGML_OP_VIEW && t->op != GGML_OP_RESHAPE && t->op != GGML_OP_NONE) {
++            const uint64_t * op64 = (const uint64_t *) t->op_params;
++            h0 = ggml_metal_mix64(h0, op64[0] ^ op64[1]);
++            if (t->op == GGML_OP_FLASH_ATTN_EXT || t->op == GGML_OP_ROPE || t->op == GGML_OP_CUSTOM || t->op == GGML_OP_TOP_K) {
++                h1 = ggml_metal_mix64(h1, op64[2] ^ op64[3] ^ op64[4] ^ op64[5] ^ op64[6] ^ op64[7]);
++            }
++            for (int s = 0; s < 4; ++s) {
++                const struct ggml_tensor * src = t->src[s];
++                if (!src) {
++                    break;
++                }
++                h0 = ggml_metal_mix64(h0, (uintptr_t) src->data ^ ((uint64_t) src->type << 56) ^ (uint64_t) src->ne[0]);
++                h1 = ggml_metal_mix64(h1, ((uint64_t) src->ne[1] << 32) ^ (uint64_t) src->nb[1]);
++            }
++        }
++    }
++    *out_h0 = h0;
++    *out_h1 = h1;
++}
++
+ void ggml_metal_free(ggml_metal_t ctx) {
++    ggml_metal_replay_cache_clear(ctx);
+     ggml_metal_flush_writes(ctx, false);
+     ggml_metal_flush_readbacks(ctx);
+     if (ctx->cmd_buf_last) {
+@@ -300,6 +406,8 @@ void ggml_metal_free(ggml_metal_t ctx) {
+ 
+     free(ctx->pending_wrs);
+     ctx->pending_wrs = NULL;
++    free(ctx->pending_rds);
++    ctx->pending_rds = NULL;
+ 
+     @autoreleasepool {
+         [ctx->buf_refs removeAllObjects];
+@@ -384,7 +492,7 @@ static void ggml_metal_trace_cmd_buf(id<MTLCommandBuffer> cmd_buf, const char *
+ //
+ // get_tensor_async no longer commits one command buffer per readback: the blits of one output extraction (h_nextn rows, sampled token, candidates) share a single buffer.
+ // The flush must run before any other command buffer is committed on this context so that Metal queue order keeps matching program order; after the flush, cmd_buf_last names that one buffer, so ggml_metal_synchronize waits on the graph plus all of its readbacks together instead of on whichever small trailing blit happened to be submitted last.
+-static void ggml_metal_flush_readbacks(ggml_metal_t ctx) {
++static void ggml_metal_flush_readbacks_cmd_buf(ggml_metal_t ctx) {
+     if (ctx->cmd_buf_rd == nil) {
+         return;
+     }
+@@ -407,6 +515,42 @@ static void ggml_metal_flush_readbacks(ggml_metal_t ctx) {
+     ctx->n_rd_bytes = 0;
+ }
+ 
++static void ggml_metal_flush_readbacks(ggml_metal_t ctx) {
++    if (ctx->n_pending_rd > 0) {
++        @autoreleasepool {
++            id<MTLDevice> device = ggml_metal_device_get_obj(ctx->dev);
++            if (ctx->cmd_buf_rd == nil) {
++                id<MTLCommandQueue> queue = ggml_metal_device_get_queue(ctx->dev);
++                ctx->cmd_buf_rd = [[queue commandBuffer] retain];
++                ctx->enc_rd     = [[ctx->cmd_buf_rd blitCommandEncoder] retain];
++                ctx->n_rd       = 0;
++                ctx->n_rd_bytes = 0;
++            }
++            for (int i = 0; i < ctx->n_pending_rd; ++i) {
++                const struct ggml_metal_pending_rd * rd = &ctx->pending_rds[i];
++                id<MTLBuffer> buf_dst = [device newBufferWithBytesNoCopy:rd->dst_ptr
++                                                                  length:rd->size
++                                                                 options:MTLResourceStorageModeShared
++                                                             deallocator:nil];
++                GGML_ASSERT(buf_dst);
++                [ctx->enc_rd copyFromBuffer:rd->src_buf
++                               sourceOffset:rd->src_off
++                                   toBuffer:buf_dst
++                          destinationOffset:0
++                                       size:rd->size];
++                [ctx->buf_refs addObject:buf_dst];
++                [buf_dst release];
++                [rd->src_buf release];
++                ctx->n_rd       += 1;
++                ctx->n_rd_bytes += rd->size;
++            }
++            ctx->n_pending_rd = 0;
++        }
++    }
++
++    ggml_metal_flush_readbacks_cmd_buf(ctx);
++}
++
+ static void ggml_metal_encode_pending_writes_on_cb(ggml_metal_t ctx, id<MTLCommandBuffer> cmd_buf) {
+     if (ctx->n_pending_wr == 0) {
+         return;
+@@ -480,7 +624,7 @@ static void ggml_metal_flush_writes(ggml_metal_t ctx, bool signal_done) {
+ 
+ void ggml_metal_synchronize(ggml_metal_t ctx) {
+     ggml_metal_flush_writes(ctx, true);
+-    ggml_metal_flush_readbacks(ctx);
++    ggml_metal_flush_readbacks_cmd_buf(ctx);
+ 
+     bool fast_done = false;
+ 
+@@ -534,6 +678,15 @@ void ggml_metal_synchronize(ggml_metal_t ctx) {
+         }
+     }
+ 
++    if (ctx->n_pending_rd > 0) {
++        for (int i = 0; i < ctx->n_pending_rd; ++i) {
++            const struct ggml_metal_pending_rd * rd = &ctx->pending_rds[i];
++            memcpy(rd->dst_ptr, (const uint8_t *) [rd->src_buf contents] + rd->src_off, rd->size);
++            [rd->src_buf release];
++        }
++        ctx->n_pending_rd = 0;
++    }
++
+     // check status of all command buffers
+     {
+         const int n_cb = ctx->n_cb;
+@@ -624,7 +777,7 @@ void ggml_metal_set_tensor_async(ggml_metal_t ctx, struct ggml_tensor * tensor,
+     // without touching staging buffers or creating a Metal command buffer.
+     id<MTLBuffer> dst_buf = (id<MTLBuffer>) bid_dst.metal;
+     if (ctx->cmd_buf_last == nil && ctx->cmd_buf_rd == nil && ctx->cmd_buf_wr == nil &&
+-            ctx->n_pending_wr == 0 && [dst_buf storageMode] == MTLStorageModeShared) {
++            ctx->n_pending_wr == 0 && ctx->n_pending_rd == 0 && [dst_buf storageMode] == MTLStorageModeShared) {
+         memcpy((uint8_t *) [dst_buf contents] + bid_dst.offs, data, size);
+         return;
+     }
+@@ -720,9 +873,41 @@ void ggml_metal_set_tensor_async(ggml_metal_t ctx, struct ggml_tensor * tensor,
+ }
+ 
+ void ggml_metal_get_tensor_async(ggml_metal_t ctx, const struct ggml_tensor * tensor, void * data, size_t offset, size_t size) {
+-    @autoreleasepool {
+-        ggml_metal_flush_writes(ctx, false);
++    if (size == 0) {
++        return;
++    }
++
++    ggml_metal_flush_writes(ctx, false);
++
++    struct ggml_metal_buffer_id bid_src = ggml_metal_get_buffer_id(tensor);
++    if (bid_src.metal == nil) {
++        GGML_ABORT("%s: failed to find buffer for tensor '%s'\n", __func__, tensor->name);
++    }
++
++    bid_src.offs += offset;
++
++    id<MTLBuffer> src_buf = (id<MTLBuffer>) bid_src.metal;
++    if (ctx->use_uma_rd && [src_buf storageMode] == MTLStorageModeShared) {
++        if (ctx->cmd_buf_last == nil && ctx->cmd_buf_rd == nil && ctx->cmd_buf_wr == nil && ctx->n_pending_wr == 0) {
++            memcpy(data, (const uint8_t *) [src_buf contents] + bid_src.offs, size);
++            return;
++        }
++        if (ctx->n_pending_rd >= ctx->cap_pending_rd) {
++            const int new_cap = ctx->cap_pending_rd ? ctx->cap_pending_rd * 2 : 16;
++            ctx->pending_rds = realloc(ctx->pending_rds, (size_t) new_cap * sizeof(struct ggml_metal_pending_rd));
++            GGML_ASSERT(ctx->pending_rds);
++            ctx->cap_pending_rd = new_cap;
++        }
++        ctx->pending_rds[ctx->n_pending_rd++] = (struct ggml_metal_pending_rd) {
++            /*.src_buf =*/ [src_buf retain],
++            /*.src_off =*/ bid_src.offs,
++            /*.dst_ptr =*/ data,
++            /*.size    =*/ size,
++        };
++        return;
++    }
+ 
++    @autoreleasepool {
+         id<MTLDevice> device = ggml_metal_device_get_obj(ctx->dev);
+         id<MTLBuffer> buf_dst = [device newBufferWithBytesNoCopy:data
+                                                           length:size
+@@ -731,13 +916,6 @@ void ggml_metal_get_tensor_async(ggml_metal_t ctx, const struct ggml_tensor * te
+ 
+         GGML_ASSERT(buf_dst);
+ 
+-        struct ggml_metal_buffer_id bid_src = ggml_metal_get_buffer_id(tensor);
+-        if (bid_src.metal == nil) {
+-            GGML_ABORT("%s: failed to find buffer for tensor '%s'\n", __func__, tensor->name);
+-        }
+-
+-        bid_src.offs += offset;
+-
+         // encode the copy into the context's coalesced readback command buffer instead of committing a dedicated buffer per readback.
+         // The buffer is committed by ggml_metal_flush_readbacks before the next non-readback operation on this context (and at the latest by ggml_metal_synchronize), so ordering is preserved and callers still find their data after a synchronize.
+         if (ctx->cmd_buf_rd == nil) {
+@@ -961,18 +1139,137 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
+         if (n_cb == 1 && ctx->abort_callback == NULL && !use_capture) {
+             const int n_nodes_chunk = 256;
+             const bool cb0_active   = ctx->cb0_nodes > 0 && gf->n_nodes >= ctx->cb0_min_nodes;
+-            int chunk_target        = cb0_active ? ctx->cb0_nodes : n_nodes_chunk;
+-            const int64_t t_enc0 = ggml_trace_enabled() ? ggml_trace_now_ns() : 0;
+-            int n_chunk = 0;
++            const int64_t t_enc0    = ggml_trace_enabled() ? ggml_trace_now_ns() : 0;
+ 
+-            for (int i0 = 0; i0 < gf->n_nodes; ) {
+-                // Early-commit CB 0: commit a small first chunk so the GPU starts (and hides Metal
+-                // submission latency) while the CPU encodes the rest of the graph. For large graphs,
+-                // ramp chunk size (cb0 -> 4*cb0 -> 256) so CB 1 commits before CB 0 finishes on GPU;
+-                // when the remainder fits in one 256-node chunk (e.g. MTP draft), finish in one CB.
+-                const int cur_target = (n_chunk > 0 && gf->n_nodes - i0 <= n_nodes_chunk)
+-                        ? n_nodes_chunk
+-                        : chunk_target;
++            const bool use_replay = ctx->use_replay_cache && gf->n_nodes > 0 && !ggml_metal_fusion_info_stats(ctx->finfo) && ctx->debug_graph == 0;
++            const uint64_t cur_buf_gen = use_replay ? ggml_metal_buffer_gen() : 0;
++
++            int live_i0 = 0;
++            int live_n_chunk = 0;
++            bool skip_record = false;
++
++            if (use_replay) {
++                if (cur_buf_gen != ctx->replay_buf_gen) {
++                    ggml_metal_replay_cache_clear(ctx);
++                    ctx->replay_buf_gen = cur_buf_gen;
++                }
++
++                // Fast critical-path check: match (gf, n_nodes, n_leafs) and hash ONLY chunk 0 (~24 nodes, <0.3 us)
++                // so CB 0 commits immediately; then verify [c0_nodes, n_nodes) while the GPU is already running CB 0!
++                for (int ri = 0; ri < ctx->replay_count; ++ri) {
++                    struct ggml_metal_replay_plan * plan = &ctx->replay_cache[ri];
++                    if (plan->gf == gf && plan->n_nodes == gf->n_nodes && plan->n_leafs == gf->n_leafs &&
++                        plan->use_concurrency == ctx->use_concurrency &&
++                        plan->cb0_nodes == ctx->cb0_nodes && plan->n_chunks > 0) {
++                        uint64_t c0_h0 = 0, c0_h1 = 0;
++                        ggml_metal_graph_sig_range(gf, 0, plan->c0_nodes, &c0_h0, &c0_h1);
++                        if (c0_h0 != plan->c0_h0 || c0_h1 != plan->c0_h1) {
++                            continue;
++                        }
++
++                        // Commit CB 0 immediately before hashing the rest of the graph!
++                        {
++                            id<MTLCommandBuffer> cmd_buf = [queue commandBufferWithUnretainedReferences];
++                            [cmd_buf retain];
++                            [cmd_buf enqueue];
++
++                            if (ctx->n_pending_wr > 0) {
++                                ggml_metal_encode_pending_writes_on_cb(ctx, cmd_buf);
++                            }
++
++                            ggml_metal_replay_chunk_exec(plan->chunks[0], cmd_buf, ctx->use_concurrency);
++
++                            if (plan->n_chunks == 1) {
++                                ggml_metal_signal_done(ctx, cmd_buf);
++                            }
++
++                            if (t_enc0) {
++                                ggml_metal_trace_cmd_buf(cmd_buf, "gpu", 0, gf->n_nodes);
++                                const int64_t t_c = ggml_trace_now_ns();
++                                ggml_trace_event("mtl_chunk_commit", t_c, t_c, 0, plan->chunk_nodes[0]);
++                            }
++
++                            [cmd_buf commit];
++                            [ctx->cmd_bufs_ext addObject:cmd_buf];
++                            ctx->cmd_buf_last = cmd_buf;
++                        }
++
++                        if (plan->n_chunks == 1) {
++                            plan->lru = ++ctx->replay_lru;
++                            if (t_enc0) {
++                                ggml_trace_event("mtl_encode", t_enc0, ggml_trace_now_ns(), gf->n_nodes, 1);
++                            }
++                            return GGML_STATUS_SUCCESS;
++                        }
++
++                        // Verify remaining nodes [c0_nodes, n_nodes) while GPU executes CB 0
++                        uint64_t r_h0 = 0, r_h1 = 0;
++                        ggml_metal_graph_sig_range(gf, plan->c0_nodes, gf->n_nodes, &r_h0, &r_h1);
++                        if (r_h0 == plan->rest_h0 && r_h1 == plan->rest_h1) {
++                            plan->lru = ++ctx->replay_lru;
++
++                            for (int ci = 1; ci < plan->n_chunks; ++ci) {
++                                id<MTLCommandBuffer> cmd_buf = [queue commandBufferWithUnretainedReferences];
++                                [cmd_buf retain];
++                                [cmd_buf enqueue];
++
++                                ggml_metal_replay_chunk_exec(plan->chunks[ci], cmd_buf, ctx->use_concurrency);
++
++                                if (ci == plan->n_chunks - 1) {
++                                    ggml_metal_signal_done(ctx, cmd_buf);
++                                }
++
++                                if (t_enc0) {
++                                    ggml_metal_trace_cmd_buf(cmd_buf, "gpu", ci, gf->n_nodes);
++                                    const int64_t t_c = ggml_trace_now_ns();
++                                    ggml_trace_event("mtl_chunk_commit", t_c, t_c, ci, plan->chunk_nodes[ci]);
++                                }
++
++                                [cmd_buf commit];
++                                [ctx->cmd_bufs_ext addObject:cmd_buf];
++                                ctx->cmd_buf_last = cmd_buf;
++                            }
++
++                            if (t_enc0) {
++                                ggml_trace_event("mtl_encode", t_enc0, ggml_trace_now_ns(), gf->n_nodes, plan->n_chunks);
++                            }
++                            return GGML_STATUS_SUCCESS;
++                        }
++
++                        // Rare fallback: CB 0 matched & committed, but a later node changed; live-encode the rest
++                        live_i0 = plan->c0_nodes;
++                        live_n_chunk = 1;
++                        skip_record = true;
++                        ggml_metal_replay_plan_clear(plan);
++                        break;
++                    }
++                }
++            }
++
++            struct ggml_metal_replay_plan rec_plan;
++            memset(&rec_plan, 0, sizeof(rec_plan));
++            bool rec_ok = use_replay && !skip_record;
++
++            // When recording for replay: use minimal CB count (CB0=cb0_nodes -> CB1=256 -> CB2=ALL remaining nodes)
++            // because replaying 5,000+ nodes takes <500 us (well inside CB1's ~1 ms GPU run) and avoids 20+ inter-CB gaps!
++            int chunk_target = live_n_chunk > 0 ? n_nodes_chunk : (cb0_active ? ctx->cb0_nodes : n_nodes_chunk);
++            int n_chunk = live_n_chunk;
++
++            for (int i0 = live_i0; i0 < gf->n_nodes; ) {
++                int cur_target;
++                if (rec_ok && cb0_active) {
++                    if (n_chunk == 0) {
++                        cur_target = ctx->cb0_nodes;
++                    } else if (n_chunk == 1 && gf->n_nodes - i0 > 512) {
++                        cur_target = 256;
++                    } else {
++                        cur_target = gf->n_nodes - i0;
++                    }
++                } else {
++                    cur_target = (n_chunk > 0 && gf->n_nodes - i0 <= n_nodes_chunk)
++                            ? n_nodes_chunk
++                            : chunk_target;
++                }
+                 const int target = cur_target >= gf->n_nodes - i0 ? gf->n_nodes : i0 + cur_target;
+ 
+                 // a fusion cannot span two command buffers, so a chunk ends at the end of a fusable group
+@@ -1001,6 +1298,12 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
+                     ggml_metal_encode_pending_writes_on_cb(ctx, cmd_buf);
+                 }
+ 
++                ggml_metal_replay_chunk_t rec_chunk = rec_ok ? ggml_metal_replay_chunk_init() : NULL;
++                if (rec_ok && !rec_chunk) {
++                    rec_ok = false;
++                }
++                ggml_metal_encoder_set_recorder(rec_chunk);
++
+                 ggml_metal_op_t ctx_op = ggml_metal_op_init(ctx->dev, cmd_buf, gf, ctx->finfo, i0, i1,
+                         ctx->use_concurrency, false, ctx->debug_graph);
+ 
+@@ -1014,6 +1317,31 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
+                 }
+ 
+                 ggml_metal_op_free(ctx_op);
++                ggml_metal_encoder_set_recorder(NULL);
++
++                if (rec_chunk) {
++                    ggml_metal_replay_chunk_finalize(rec_chunk);
++                    if (rec_plan.n_chunks >= rec_plan.cap_chunks) {
++                        int ncap = rec_plan.cap_chunks ? rec_plan.cap_chunks * 2 : 16;
++                        ggml_metal_replay_chunk_t * nc = (ggml_metal_replay_chunk_t *) realloc(
++                                rec_plan.chunks, (size_t) ncap * sizeof(ggml_metal_replay_chunk_t));
++                        int * nn = (int *) realloc(rec_plan.chunk_nodes, (size_t) ncap * sizeof(int));
++                        if (nc && nn) {
++                            rec_plan.chunks      = nc;
++                            rec_plan.chunk_nodes = nn;
++                            rec_plan.cap_chunks  = ncap;
++                        } else {
++                            rec_ok = false;
++                        }
++                    }
++                    if (rec_ok) {
++                        rec_plan.chunks[rec_plan.n_chunks]      = rec_chunk;
++                        rec_plan.chunk_nodes[rec_plan.n_chunks] = i1 - i0;
++                        rec_plan.n_chunks++;
++                    } else {
++                        ggml_metal_replay_chunk_free(rec_chunk);
++                    }
++                }
+ 
+                 if (i1 == gf->n_nodes) {
+                     ggml_metal_signal_done(ctx, cmd_buf);
+@@ -1042,6 +1370,45 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
+                 }
+             }
+ 
++            if (rec_ok && rec_plan.n_chunks > 0 && ggml_metal_buffer_gen() == cur_buf_gen) {
++                rec_plan.gf              = gf;
++                rec_plan.n_nodes         = gf->n_nodes;
++                rec_plan.n_leafs         = gf->n_leafs;
++                rec_plan.c0_nodes        = rec_plan.chunk_nodes[0];
++                ggml_metal_graph_sig_range(gf, 0, rec_plan.c0_nodes, &rec_plan.c0_h0, &rec_plan.c0_h1);
++                if (rec_plan.c0_nodes < gf->n_nodes) {
++                    ggml_metal_graph_sig_range(gf, rec_plan.c0_nodes, gf->n_nodes, &rec_plan.rest_h0, &rec_plan.rest_h1);
++                }
++                rec_plan.buf_gen         = cur_buf_gen;
++                rec_plan.lru             = ++ctx->replay_lru;
++                rec_plan.use_concurrency = ctx->use_concurrency;
++                rec_plan.cb0_nodes       = ctx->cb0_nodes;
++
++                int slot = -1;
++                for (int ri = 0; ri < ctx->replay_count; ++ri) {
++                    if (ctx->replay_cache[ri].gf == gf || ctx->replay_cache[ri].n_chunks == 0) {
++                        slot = ri;
++                        break;
++                    }
++                }
++                if (slot < 0) {
++                    if (ctx->replay_count < GGML_METAL_REPLAY_CACHE_MAX) {
++                        slot = ctx->replay_count++;
++                    } else {
++                        slot = 0;
++                        for (int ri = 1; ri < ctx->replay_count; ++ri) {
++                            if (ctx->replay_cache[ri].lru < ctx->replay_cache[slot].lru) {
++                                slot = ri;
++                            }
++                        }
++                    }
++                }
++                ggml_metal_replay_plan_clear(&ctx->replay_cache[slot]);
++                ctx->replay_cache[slot] = rec_plan;
++            } else {
++                ggml_metal_replay_plan_clear(&rec_plan);
++            }
++
+             if (t_enc0) {
+                 ggml_trace_event("mtl_encode", t_enc0, ggml_trace_now_ns(), gf->n_nodes, n_chunk);
+             }
+@@ -1206,13 +1573,14 @@ void ggml_metal_graph_optimize(ggml_metal_t ctx, struct ggml_cgraph * gf) {
+ 
+ void ggml_metal_event_record(ggml_metal_t ctx, ggml_metal_event_t ev) {
+     @autoreleasepool {
+-        ggml_metal_flush_readbacks(ctx);
++        ggml_metal_flush_readbacks_cmd_buf(ctx);
+         ggml_metal_flush_writes(ctx, false);
+ 
+         id<MTLCommandQueue> queue = ggml_metal_device_get_queue(ctx->dev);
+         id<MTLCommandBuffer> cmd_buf = [queue commandBuffer];
+ 
+         ggml_metal_event_encode_signal(ev, cmd_buf);
++        ggml_metal_signal_done(ctx, cmd_buf);
+ 
+         [cmd_buf commit];
+ 
+diff --git a/ggml/src/ggml-metal/ggml-metal-device.h b/ggml/src/ggml-metal/ggml-metal-device.h
+index ac527ee..cf3f440 100644
+--- a/ggml/src/ggml-metal/ggml-metal-device.h
++++ b/ggml/src/ggml-metal/ggml-metal-device.h
+@@ -91,6 +91,20 @@ void ggml_metal_encoder_memory_barrier(ggml_metal_encoder_t encoder);
+ 
+ void ggml_metal_encoder_end_encoding(ggml_metal_encoder_t encoder);
+ 
++//
++// Recorded compute-encoder replay cache (n=1 cached graphs)
++//
++
++typedef struct ggml_metal_replay_chunk * ggml_metal_replay_chunk_t;
++
++ggml_metal_replay_chunk_t ggml_metal_replay_chunk_init(void);
++void ggml_metal_replay_chunk_finalize(ggml_metal_replay_chunk_t chunk);
++void ggml_metal_replay_chunk_free(ggml_metal_replay_chunk_t chunk);
++void ggml_metal_replay_chunk_exec(ggml_metal_replay_chunk_t chunk, ggml_metal_cmd_buf_t cmd_buf_raw, bool concurrent);
++
++void ggml_metal_encoder_set_recorder(ggml_metal_replay_chunk_t chunk);
++uint64_t ggml_metal_buffer_gen(void);
++
+ //
+ // MTLLibrary wrapper
+ //
+diff --git a/ggml/src/ggml-metal/ggml-metal-device.m b/ggml/src/ggml-metal/ggml-metal-device.m
+index 2eb4a5d..31dab22 100644
+--- a/ggml/src/ggml-metal/ggml-metal-device.m
++++ b/ggml/src/ggml-metal/ggml-metal-device.m
+@@ -834,11 +834,220 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_compile_pipeline(ggml_
+ }
+ 
+ //
+-// MTLComputeCommandEncoder wrapper
++// MTLComputeCommandEncoder wrapper + recorded replay cache
+ //
+ 
++enum ggml_metal_replay_op {
++    GGML_METAL_REPLAY_SET_PIPELINE = 0,
++    GGML_METAL_REPLAY_SET_BYTES    = 1,
++    GGML_METAL_REPLAY_SET_BUFFER   = 2,
++    GGML_METAL_REPLAY_SET_BUFFERS  = 3,
++    GGML_METAL_REPLAY_SET_SMEM     = 4,
++    GGML_METAL_REPLAY_DISPATCH     = 5,
++    GGML_METAL_REPLAY_BARRIER      = 6,
++};
++
++struct ggml_metal_replay_cmd {
++    uint8_t  op;
++    uint8_t  idx;
++    uint16_t count;
++    uint32_t u32; // bytes offset/size or bufs_pool offset
++    union {
++        __unsafe_unretained id<MTLComputePipelineState> pso;
++        struct {
++            __unsafe_unretained id<MTLBuffer> buf;
++            NSUInteger offs;
++        } buf;
++        struct {
++            uint32_t size;
++        } bytes;
++        struct {
++            NSUInteger size;
++        } smem;
++        struct {
++            uint32_t tg0, tg1, tg2;
++            uint16_t tptg0, tptg1, tptg2;
++        } disp;
++    } a;
++};
++
++struct ggml_metal_replay_chunk {
++    struct ggml_metal_replay_cmd * cmds;
++    int n_cmds;
++    int cap_cmds;
++
++    uint8_t * bytes_pool;
++    size_t    bytes_len;
++    size_t    bytes_cap;
++
++    __unsafe_unretained id<MTLBuffer> * bufs_pool;
++    NSUInteger                        * offs_pool;
++    int n_bufs;
++    int cap_bufs;
++
++    bool overflow;
++};
++
++static _Thread_local struct ggml_metal_replay_chunk * g_metal_replay_rec = NULL;
++static _Atomic uint64_t g_metal_buf_gen = 1;
++
++uint64_t ggml_metal_buffer_gen(void) {
++    return atomic_load_explicit(&g_metal_buf_gen, memory_order_acquire);
++}
++
++void ggml_metal_encoder_set_recorder(ggml_metal_replay_chunk_t chunk) {
++    g_metal_replay_rec = chunk;
++}
++
++ggml_metal_replay_chunk_t ggml_metal_replay_chunk_init(void) {
++    return (ggml_metal_replay_chunk_t) calloc(1, sizeof(struct ggml_metal_replay_chunk));
++}
++
++void ggml_metal_replay_chunk_free(ggml_metal_replay_chunk_t chunk) {
++    if (!chunk) {
++        return;
++    }
++    free(chunk->cmds);
++    free(chunk->bytes_pool);
++    free(chunk->bufs_pool);
++    free(chunk->offs_pool);
++    free(chunk);
++}
++
++static struct ggml_metal_replay_cmd * ggml_metal_replay_push_cmd(struct ggml_metal_replay_chunk * rec) {
++    if (rec->n_cmds >= rec->cap_cmds) {
++        int ncap = rec->cap_cmds ? rec->cap_cmds * 2 : 256;
++        struct ggml_metal_replay_cmd * n = (struct ggml_metal_replay_cmd *) realloc(
++                rec->cmds, (size_t) ncap * sizeof(struct ggml_metal_replay_cmd));
++        if (!n) {
++            rec->overflow = true;
++            return NULL;
++        }
++        rec->cmds = n;
++        rec->cap_cmds = ncap;
++    }
++    return &rec->cmds[rec->n_cmds++];
++}
++
++void ggml_metal_replay_chunk_finalize(ggml_metal_replay_chunk_t chunk) {
++    if (!chunk || chunk->overflow || chunk->n_cmds <= 0) {
++        return;
++    }
++
++    // Collapse contiguous runs of SET_BUFFER (idx, idx+1, ...) into one SET_BUFFERS call
++    // and elide redundant SET_PIPELINE calls.
++    int out = 0;
++    __unsafe_unretained id<MTLComputePipelineState> last_pso = nil;
++
++    for (int i = 0; i < chunk->n_cmds; ) {
++        struct ggml_metal_replay_cmd * c = &chunk->cmds[i];
++
++        if (c->op == GGML_METAL_REPLAY_SET_PIPELINE) {
++            if (c->a.pso == last_pso) {
++                i++;
++                continue;
++            }
++            last_pso = c->a.pso;
++            chunk->cmds[out++] = *c;
++            i++;
++            continue;
++        }
++
++        if (c->op == GGML_METAL_REPLAY_SET_BUFFER) {
++            int run = 1;
++            while (i + run < chunk->n_cmds &&
++                   chunk->cmds[i + run].op == GGML_METAL_REPLAY_SET_BUFFER &&
++                   chunk->cmds[i + run].idx == (uint8_t) (c->idx + run) &&
++                   run < 31) {
++                run++;
++            }
++            if (run >= 2) {
++                if (chunk->n_bufs + run > chunk->cap_bufs) {
++                    int ncap = chunk->cap_bufs ? chunk->cap_bufs * 2 : 256;
++                    while (ncap < chunk->n_bufs + run) ncap *= 2;
++                    __unsafe_unretained id<MTLBuffer> * nb = (__unsafe_unretained id<MTLBuffer> *) realloc(
++                            chunk->bufs_pool, (size_t) ncap * sizeof(id<MTLBuffer>));
++                    NSUInteger * no = (NSUInteger *) realloc(
++                            chunk->offs_pool, (size_t) ncap * sizeof(NSUInteger));
++                    if (!nb || !no) {
++                        chunk->overflow = true;
++                        return;
++                    }
++                    chunk->bufs_pool = nb;
++                    chunk->offs_pool = no;
++                    chunk->cap_bufs  = ncap;
++                }
++                const uint32_t base = (uint32_t) chunk->n_bufs;
++                for (int k = 0; k < run; ++k) {
++                    chunk->bufs_pool[base + k] = chunk->cmds[i + k].a.buf.buf;
++                    chunk->offs_pool[base + k] = chunk->cmds[i + k].a.buf.offs;
++                }
++                chunk->n_bufs += run;
++
++                struct ggml_metal_replay_cmd merged;
++                memset(&merged, 0, sizeof(merged));
++                merged.op    = GGML_METAL_REPLAY_SET_BUFFERS;
++                merged.idx   = c->idx;
++                merged.count = (uint16_t) run;
++                merged.u32   = base;
++                chunk->cmds[out++] = merged;
++                i += run;
++                continue;
++            }
++        }
++
++        chunk->cmds[out++] = *c;
++        i++;
++    }
++    chunk->n_cmds = out;
++}
++
++void ggml_metal_replay_chunk_exec(ggml_metal_replay_chunk_t chunk, ggml_metal_cmd_buf_t cmd_buf_raw, bool concurrent) {
++    id<MTLCommandBuffer> cmd_buf = (id<MTLCommandBuffer>) cmd_buf_raw;
++    id<MTLComputeCommandEncoder> enc = concurrent
++        ? [cmd_buf computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent]
++        : [cmd_buf computeCommandEncoder];
++
++    const struct ggml_metal_replay_cmd * cmds = chunk->cmds;
++    const int n = chunk->n_cmds;
++    const uint8_t * bytes_pool = chunk->bytes_pool;
++    __unsafe_unretained id<MTLBuffer> * bufs_pool = chunk->bufs_pool;
++    const NSUInteger * offs_pool = chunk->offs_pool;
++
++    for (int i = 0; i < n; ++i) {
++        const struct ggml_metal_replay_cmd * c = &cmds[i];
++        switch (c->op) {
++            case GGML_METAL_REPLAY_SET_PIPELINE:
++                [enc setComputePipelineState:c->a.pso];
++                break;
++            case GGML_METAL_REPLAY_SET_BYTES:
++                [enc setBytes:(bytes_pool + c->u32) length:c->a.bytes.size atIndex:c->idx];
++                break;
++            case GGML_METAL_REPLAY_SET_BUFFER:
++                [enc setBuffer:c->a.buf.buf offset:c->a.buf.offs atIndex:c->idx];
++                break;
++            case GGML_METAL_REPLAY_SET_BUFFERS:
++                [enc setBuffers:(bufs_pool + c->u32) offsets:(offs_pool + c->u32) withRange:NSMakeRange(c->idx, c->count)];
++                break;
++            case GGML_METAL_REPLAY_SET_SMEM:
++                [enc setThreadgroupMemoryLength:c->a.smem.size atIndex:c->idx];
++                break;
++            case GGML_METAL_REPLAY_DISPATCH:
++                [enc dispatchThreadgroups:MTLSizeMake(c->a.disp.tg0, c->a.disp.tg1, c->a.disp.tg2)
++                    threadsPerThreadgroup:MTLSizeMake(c->a.disp.tptg0, c->a.disp.tptg1, c->a.disp.tptg2)];
++                break;
++            case GGML_METAL_REPLAY_BARRIER:
++                [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
++                break;
++        }
++    }
++
++    [enc endEncoding];
++}
++
+ struct ggml_metal_encoder {
+     id<MTLComputeCommandEncoder> obj;
++    struct ggml_metal_replay_chunk * rec;
+ };
+ 
+ ggml_metal_encoder_t ggml_metal_encoder_init(ggml_metal_cmd_buf_t cmd_buf_raw, bool concurrent) {
+@@ -853,6 +1062,7 @@ ggml_metal_encoder_t ggml_metal_encoder_init(ggml_metal_cmd_buf_t cmd_buf_raw, b
+     }
+ 
+     [res->obj retain];
++    res->rec = g_metal_replay_rec;
+ 
+     return res;
+ }
+@@ -878,14 +1088,59 @@ void ggml_metal_encoder_set_pipeline(ggml_metal_encoder_t encoder, struct ggml_m
+     }
+ 
+     [encoder->obj setComputePipelineState:pipeline.pipeline->obj];
++
++    if (encoder->rec && !encoder->rec->overflow) {
++        struct ggml_metal_replay_cmd * c = ggml_metal_replay_push_cmd(encoder->rec);
++        if (c) {
++            c->op    = GGML_METAL_REPLAY_SET_PIPELINE;
++            c->a.pso = pipeline.pipeline->obj;
++        }
++    }
+ }
+ 
+ void ggml_metal_encoder_set_bytes(ggml_metal_encoder_t encoder, void * data, size_t size, int idx) {
+     [encoder->obj setBytes:data length:size atIndex:idx];
++
++    if (encoder->rec && !encoder->rec->overflow) {
++        struct ggml_metal_replay_chunk * rec = encoder->rec;
++        const size_t aligned = (rec->bytes_len + 7) & ~(size_t)7;
++        const size_t need = aligned + size;
++        if (need > rec->bytes_cap) {
++            size_t ncap = rec->bytes_cap ? rec->bytes_cap * 2 : 4096;
++            while (ncap < need) ncap *= 2;
++            uint8_t * np = (uint8_t *) realloc(rec->bytes_pool, ncap);
++            if (!np) {
++                rec->overflow = true;
++                return;
++            }
++            rec->bytes_pool = np;
++            rec->bytes_cap  = ncap;
++        }
++        memcpy(rec->bytes_pool + aligned, data, size);
++        rec->bytes_len = need;
++
++        struct ggml_metal_replay_cmd * c = ggml_metal_replay_push_cmd(rec);
++        if (c) {
++            c->op           = GGML_METAL_REPLAY_SET_BYTES;
++            c->idx          = (uint8_t) idx;
++            c->u32          = (uint32_t) aligned;
++            c->a.bytes.size = (uint32_t) size;
++        }
++    }
+ }
+ 
+ void ggml_metal_encoder_set_buffer(ggml_metal_encoder_t encoder, struct ggml_metal_buffer_id buffer, int idx) {
+     [encoder->obj setBuffer:buffer.metal offset:buffer.offs atIndex:idx];
++
++    if (encoder->rec && !encoder->rec->overflow) {
++        struct ggml_metal_replay_cmd * c = ggml_metal_replay_push_cmd(encoder->rec);
++        if (c) {
++            c->op         = GGML_METAL_REPLAY_SET_BUFFER;
++            c->idx        = (uint8_t) idx;
++            c->a.buf.buf  = buffer.metal;
++            c->a.buf.offs = buffer.offs;
++        }
++    }
+ }
+ 
+ void ggml_metal_encoder_set_threadgroup_memory_size(ggml_metal_encoder_t encoder, size_t size, int idx) {
+@@ -893,14 +1148,43 @@ void ggml_metal_encoder_set_threadgroup_memory_size(ggml_metal_encoder_t encoder
+     GGML_ASSERT(size % 16 == 0);
+ 
+     [encoder->obj setThreadgroupMemoryLength:size atIndex:idx];
++
++    if (encoder->rec && !encoder->rec->overflow) {
++        struct ggml_metal_replay_cmd * c = ggml_metal_replay_push_cmd(encoder->rec);
++        if (c) {
++            c->op          = GGML_METAL_REPLAY_SET_SMEM;
++            c->idx         = (uint8_t) idx;
++            c->a.smem.size = (NSUInteger) size;
++        }
++    }
+ }
+ 
+ void ggml_metal_encoder_dispatch_threadgroups(ggml_metal_encoder_t encoder, int tg0, int tg1, int tg2, int tptg0, int tptg1, int tptg2) {
+     [encoder->obj dispatchThreadgroups:MTLSizeMake(tg0, tg1, tg2) threadsPerThreadgroup:MTLSizeMake(tptg0, tptg1, tptg2)];
++
++    if (encoder->rec && !encoder->rec->overflow) {
++        struct ggml_metal_replay_cmd * c = ggml_metal_replay_push_cmd(encoder->rec);
++        if (c) {
++            c->op           = GGML_METAL_REPLAY_DISPATCH;
++            c->a.disp.tg0   = (uint32_t) tg0;
++            c->a.disp.tg1   = (uint32_t) tg1;
++            c->a.disp.tg2   = (uint32_t) tg2;
++            c->a.disp.tptg0 = (uint16_t) tptg0;
++            c->a.disp.tptg1 = (uint16_t) tptg1;
++            c->a.disp.tptg2 = (uint16_t) tptg2;
++        }
++    }
+ }
+ 
+ void ggml_metal_encoder_memory_barrier(ggml_metal_encoder_t encoder) {
+     [encoder->obj memoryBarrierWithScope:MTLBarrierScopeBuffers];
++
++    if (encoder->rec && !encoder->rec->overflow) {
++        struct ggml_metal_replay_cmd * c = ggml_metal_replay_push_cmd(encoder->rec);
++        if (c) {
++            c->op = GGML_METAL_REPLAY_BARRIER;
++        }
++    }
+ }
+ 
+ void ggml_metal_encoder_end_encoding(ggml_metal_encoder_t encoder) {
+@@ -2447,6 +2731,7 @@ ggml_metal_buffer_t ggml_metal_buffer_map(ggml_metal_device_t dev, void * ptr, s
+ }
+ 
+ void ggml_metal_buffer_free(ggml_metal_buffer_t buf) {
++    atomic_fetch_add_explicit(&g_metal_buf_gen, 1, memory_order_release);
+     @autoreleasepool {
+         ggml_metal_device_rsets_rm(buf->dev, buf->rset);
+ 
+-- 
+2.50.1 (Apple Git-155)
+

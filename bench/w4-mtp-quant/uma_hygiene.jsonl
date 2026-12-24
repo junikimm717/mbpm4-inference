@@ -1,7 +1,0 @@
-{"label": "uma_hygiene", "task": "write", "temp": 0.0, "prompt_n": 52, "pp_tps": 156.7, "gen": 512, "tg_tps": 127.9, "draft_n": 405, "accepted": 354, "accept_rate": 0.874}
-{"label": "uma_hygiene", "task": "prose", "temp": 0.0, "prompt_n": 56, "pp_tps": 229.1, "gen": 512, "tg_tps": 102.5, "draft_n": 357, "accepted": 282, "accept_rate": 0.79}
-{"label": "uma_hygiene", "task": "think", "temp": 0.0, "prompt_n": 68, "pp_tps": 257.2, "gen": 512, "tg_tps": 105.9, "draft_n": 347, "accepted": 285, "accept_rate": 0.821}
-{"label": "uma_hygiene", "task": "write", "temp": 1.0, "prompt_n": 52, "pp_tps": 224.9, "gen": 512, "tg_tps": 114.0, "draft_n": 494, "accepted": 349, "accept_rate": 0.706}
-{"label": "uma_hygiene", "task": "prose", "temp": 1.0, "prompt_n": 56, "pp_tps": 249.5, "gen": 512, "tg_tps": 92.0, "draft_n": 433, "accepted": 261, "accept_rate": 0.603}
-{"label": "uma_hygiene", "task": "think", "temp": 1.0, "prompt_n": 68, "pp_tps": 277.6, "gen": 512, "tg_tps": 96.2, "draft_n": 379, "accepted": 262, "accept_rate": 0.691}
-{"label": "uma_hygiene", "main_tg_tps": 106.4, "mean_tg_tps": 106.4}

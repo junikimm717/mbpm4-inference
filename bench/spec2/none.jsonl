@@ -1,7 +1,0 @@
-{"label": "none", "task": "write", "temp": 0.0, "prompt_n": 71, "pp_tps": 233.8, "gen": 512, "tg_tps": 52.1, "draft_n": 0, "accepted": 0, "accept_rate": null}
-{"label": "none", "task": "edit", "temp": 0.0, "prompt_n": 3138, "pp_tps": 594.1, "gen": 512, "tg_tps": 49.5, "draft_n": 0, "accepted": 0, "accept_rate": null}
-{"label": "none", "task": "prose", "temp": 0.0, "prompt_n": 74, "pp_tps": 250.8, "gen": 512, "tg_tps": 52.0, "draft_n": 0, "accepted": 0, "accept_rate": null}
-{"label": "none", "task": "write", "temp": 1.0, "prompt_n": 71, "pp_tps": 248.1, "gen": 512, "tg_tps": 52.2, "draft_n": 0, "accepted": 0, "accept_rate": null}
-{"label": "none", "task": "edit", "temp": 1.0, "prompt_n": 3139, "pp_tps": 630.6, "gen": 512, "tg_tps": 49.1, "draft_n": 0, "accepted": 0, "accept_rate": null}
-{"label": "none", "task": "prose", "temp": 1.0, "prompt_n": 75, "pp_tps": 257.7, "gen": 512, "tg_tps": 51.8, "draft_n": 0, "accepted": 0, "accept_rate": null}
-{"label": "none", "mean_tg_tps": 51.1}

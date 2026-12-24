@@ -1,3 +1,0 @@
-{"label": "bench_t1", "task": "think", "temp": 1.0, "prompt_n": 68, "pp_tps": 155.5, "gen": 512, "tg_tps": 89.8, "draft_n": 296, "accepted": 230, "accept_rate": 0.777}
-{"label": "bench_t1", "task": "prose", "temp": 1.0, "prompt_n": 56, "pp_tps": 228.8, "gen": 512, "tg_tps": 95.0, "draft_n": 400, "accepted": 269, "accept_rate": 0.672}
-{"label": "bench_t1", "main_tg_tps": 92.4, "mean_tg_tps": 92.4}

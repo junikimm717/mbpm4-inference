@@ -1,8 +1,0 @@
-{"label": "shipped_0046", "case": "d4.5k_t0", "temp": 0.0, "prompt_n": 5341, "pp_tps": 564.4, "gen": 512, "tg_tps": 106.7, "draft_n": 382, "accepted": 315, "accept_rate": 0.825, "sha": "594f25c0235b"}
-{"label": "shipped_0046", "case": "d4.5k_t1", "temp": 1.0, "prompt_n": 5341, "pp_tps": 621.4, "gen": 512, "tg_tps": 96.6, "draft_n": 592, "accepted": 327, "accept_rate": 0.552, "sha": "cefa50bb373c"}
-{"label": "shipped_0046", "case": "d9.0k_t0", "temp": 0.0, "prompt_n": 11321, "pp_tps": 595.9, "gen": 512, "tg_tps": 104.7, "draft_n": 555, "accepted": 350, "accept_rate": 0.631, "sha": "47b3b2ed151a"}
-{"label": "shipped_0046", "mean_tg_tps": 102.67, "hashes": {"d4.5k_t0": "594f25c0235b", "d9.0k_t0": "47b3b2ed151a"}}
-{"label": "shipped_0046", "case": "d4.5k_t0", "temp": 0.0, "prompt_n": 5341, "pp_tps": 526.6, "gen": 512, "tg_tps": 106.9, "draft_n": 382, "accepted": 315, "accept_rate": 0.825, "sha": "594f25c0235b"}
-{"label": "shipped_0046", "case": "d4.5k_t1", "temp": 1.0, "prompt_n": 5341, "pp_tps": 623.5, "gen": 512, "tg_tps": 96.4, "draft_n": 592, "accepted": 327, "accept_rate": 0.552, "sha": "cefa50bb373c"}
-{"label": "shipped_0046", "case": "d9.0k_t0", "temp": 0.0, "prompt_n": 11321, "pp_tps": 595.4, "gen": 512, "tg_tps": 104.6, "draft_n": 555, "accepted": 350, "accept_rate": 0.631, "sha": "47b3b2ed151a"}
-{"label": "shipped_0046", "mean_tg_tps": 102.63, "hashes": {"d4.5k_t0": "594f25c0235b", "d9.0k_t0": "47b3b2ed151a"}}

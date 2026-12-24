@@ -30,19 +30,17 @@ patches/README.md (one row per shipped patch, with kill switches).
   and remove a stale `/tmp/qwen4-gpu.lock` only when its owner pid is dead.
 
 ## Layout
-- `config.env`: every pin (llama.cpp commit e922afc, HF revisions, quant, context, draft head).
-- `patches/series/NNNN-*.patch`: applied in order by `scripts/build-llama.sh` onto a clean clone →
-  `vendor/llama.cpp` (shipped binaries in `vendor/llama.cpp/build/bin`). `patches/candidates/`: unshipped
-  work with results (`patches/candidates/round2/RESULTS.md`).
-- `vendor/wt-*`: git worktrees of llama.cpp used for development. `vendor/wt-n1` HEAD 828b413 = series
-  0001–0025; branch `r2` in `vendor/wt-r2` starts at 0026 (1f4fb04). Create new work as
-  `git -C vendor/wt-n1 worktree add ../wt-<name> -b <name> <base>`.
-- `scripts/`: serve.sh (shipped flags), pi.sh, bench_spec_fixed.py (the benchmark), build/download scripts.
-- `tools/`: ab_spec.sh (A/B harness), gpu-lock.sh, roofline/ (byte+FLOP floor model, hardware probe),
-  metal-asm.sh (+REVIEW-GUIDE.md: registers/spills of a kernel), prof_summary.py, trace/ (GGML_TRACE analysis),
-  pi_tmux_bench.sh (live pi test).
+- `config.env`: every pin (llama.cpp commit e922afc, HF revisions, quant, context, distilled MTP heads).
+- `patches/series/NNNN-*.patch`: 50 patches applied in order by `scripts/build-llama.sh` onto a clean clone →
+  `vendor/llama.cpp` (shipped binaries in `vendor/llama.cpp/build/bin`).
+- New llama.cpp worktrees: create via `git -C vendor/llama.cpp worktree add ../wt-<name> -b <name> HEAD` and prune when done (`rm -rf vendor/wt-<name> && git -C vendor/llama.cpp worktree prune`).
+- `scripts/`: `serve.sh` (`PROFILE=fast|translate`), `gui.sh`, `pi.sh`, `bench_spec_fixed.py`, `bench.sh`, `build-llama.sh`, `download.sh`, `download-drafts.sh`.
+- `chat-agent/`: Preact + Node web UI (`:8180`, `make gui`) auto-adapting to the active `:8080` profile (`Agent` or `Translate`).
+- `tools/`: `ab_spec.sh` (A/B harness), `gpu-lock.sh`, `roofline/` (byte+FLOP floor model, hardware probe),
+  `metal-asm.sh` (+ `REVIEW-GUIDE.md`), `prof_summary.py`, `trace/` (GGML_TRACE analysis), `pi_tmux_bench.sh`, `mtp-distill/`.
 - `pi-agent/`: pi config; `extensions/tps.ts` puts tok/s in pi's footer (`/tps` for history).
-- `bench/`: raw benchmark outputs, one directory per experiment.
+- `bench/`: latest milestone A/B runs (`ship50-ab`, `ship49-ab`, `long-ctx-32k-64k`, `translate/bench_translate.py`).
+- `models/`: active weights only (`AD-IQ2_XS` target shards + V2 & V3-KO distilled MTP heads, ~26 GB).
 
 ## Measuring (the rules that keep results honest)
 - **Headline metric = `main_tg_tps`**: mean decode tok/s over think/prose/write at temp 0 and 1
@@ -58,11 +56,10 @@ patches/README.md (one row per shipped patch, with kill switches).
   time inside fused packs (the "184 µs router top-k" was really the expert gate/up kernel). Use it for
   attribution only; confirm with end-to-end timings or a knockout (make a kernel return early, time the step).
 
-## Current numbers (2026-12-24, shipped = series 0001–0049 + V2/V3-KO on-policy distilled AD-IQ2_XS MTP heads)
-Short-ctx `main_tg_tps` ≈ **106.4–107.5** (peak **107.0+**; `0049` Hadamard-512 `Q1_0` shortlist + shared MTP `Q6_K` `output.weight` `bench/ship49-ab` `+1.10 tok/s` 2/2 [`prose@1` `89.5 → 95.2` (+6.4%, accept `67.9% → 74.7%`), `write@1` `104.3 → 109.7` (+5.1%, accept `73.8% → 76.1%`), **−587 MiB wired RAM**]; `bench/w4-ship44-ab` `105.85 → 106.40`, `T=0` `110.48 → 111.53`, `write@0` `128.1`, `edit` `196.9`; `0048` `ngram-sam` `edit@1` `186.6 → 196.0–199.4` [+5–7%], accept `81.6% → 91.3–92.4%`, ~50 KB RAM; `bench/mtp-distill-v2-ab` `100.70 stock → 102.87 v1 → 105.63 v2`, +18.7% over 0026).
-Translate (`PROFILE=translate`, `0047–0049` + V3-KO MTP head + `p_min=0.6`, `bench/ship49-ab`, 2 interleaved rounds):
-decode **`93.3 → 99.5 t/s`** (`+6.6%`; **KO `85.7 → 92.5 t/s` [+7.9%], accept `48.9% → 65.0%` [+16.1 pp], KO mean total −140 ms**),
-median total **`479.4 ms`** (mean **`533.8 ms`**, down from `595.6 ms` pre-0049 and `2,351 ms` thinking baseline), `18/18` exact match at `hdmd=512` (fixes raw-`Q1_0` Korean outlier corruption);
+## Current numbers (2026-12-24, shipped = series 0001–0050 + V2/V3-KO on-policy distilled AD-IQ2_XS MTP heads)
+Short-ctx `main_tg_tps` ≈ **107.5–108.6** (peak **108+**; `0050` Metal compute-encoder replay cache + zero-byte split-input sync fix + deferred UMA readbacks `bench/ship50-ab` **`+1.10 tok/s` / `+1.12%` 2/2** [`T=0` `think +2.0%`, `prose +2.1%`, `write +1.6%`, `edit +2.9%`, bit-identical greedy `bdb8a6d235a9`]; `0049` Hadamard-512 `Q1_0` shortlist + shared MTP `Q6_K` `output.weight` `bench/ship49-ab` `+1.10 tok/s` 2/2 [`prose@1` `89.5 → 95.2` (+6.4%, accept `67.9% → 74.7%`), `write@1` `104.3 → 109.7` (+5.1%, accept `73.8% → 76.1%`), **−587 MiB wired RAM**]; `bench/w4-ship44-ab` `105.85 → 106.40`, `T=0` `110.48 → 111.53`, `write@0` `128.1`, `edit` `196.9`; `0048` `ngram-sam` `edit@1` `186.6 → 196.0–199.4` [+5–7%], accept `81.6% → 91.3–92.4%`, ~50 KB RAM; `bench/mtp-distill-v2-ab` `100.70 stock → 102.87 v1 → 105.63 v2`, +18.7% over 0026).
+Translate (`PROFILE=translate`, `0047–0050` + V3-KO MTP head + `p_min=0.6`, `bench/ship49-ab` + `bench/ship50-ab`, 2 interleaved rounds):
+`0049` decode `93.3 → 99.5 t/s` (`+6.6%`, KO `85.7 → 92.5 t/s` [+7.9%], accept `48.9% → 65.0%` [+16.1 pp], `18/18` exact match at `hdmd=512`), plus `0050` **`+1.50 t/s` (`+1.59%`, 2/2)** and **`−10.9 ms` median total** (`494.9 → 484.0 ms`, EN/KO/ES all faster 2/2);
 `MTP_TRANSLATE_FILE` (`...-v3-ko.gguf`, HF `junikimm717/Qwen4-35B-A3B-Uncensored-AD-IQ2_XS-MTP-GGUF`) is default for `PROFILE=translate`.
 Deep-ctx 4.5K–9K (`bench/pi-ship46-ab`, 2 interleaved rounds, 0045+0046): **`96.04 → 102.65 tok/s`** (+6.61 / +6.9%;
 `4.5K T0` `105.05 → 106.80` bit-identical `594f25c0235b`, `4.5K T1` `93.60 → 96.50`, `9.0K T0` `89.45 → 104.65` via Metal `KV_ROWS`).
@@ -71,7 +68,7 @@ auto-inject `AGENTS.md`): **85.5 tok/s** over 2,200 tokens (peak **88.9**), Turn
 V2 distilled MTP head (`models/drafts/distilled/mtp-Qwen4-35B-A3B-AD-IQ2_XS-Q8_0.gguf`, 4× L40S on-policy `K=4` CE+JSD) is
 default in `scripts/serve.sh` (`MTP_PATH=...` to override; V1 kept at `...-v1.gguf`). Plain decode 63.5 tok/s, prefill ~734 tok/s.
 Memory floor: 8.0 ms (1 tok), 14.4 ms (5 tok); measured ~14.5 / 18.6 / 25.4 ms (1/2/5 tok); MTP draft 0.94 ms, `process()` 0.08 ms,
-`srv_accept` 13–14 µs; GPU busy 94.6–94.8% (`tok_embd` med 2.0 µs, `ple` med 3.7 µs, `n_splits=1`).
+`srv_accept` 13–14 µs; GPU busy **95.7–95.9%** (`TARGET` CB 0 commit `21 µs`, `mtl_encode` `496 µs` target / `34 µs` draft, `gpu_set=0`, `gpu_rd=0`, `tok_embd` med 2.0 µs, `ple` med 3.7 µs, `n_splits=1`).
 
 ## Playbooks (skills/)
 Step-by-step procedures, one folder each with a `SKILL.md` (YAML front matter `name` + `description`, then
