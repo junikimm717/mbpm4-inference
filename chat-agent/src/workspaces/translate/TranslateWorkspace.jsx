@@ -4,7 +4,7 @@ import { DeploymentBar } from "../../components/DeploymentBar.jsx";
 import { ErrorBanner } from "../../components/ErrorBanner.jsx";
 import { MetricsLine } from "../../components/MetricsLine.jsx";
 import { buildTranslationRequest } from "./promptBuilders.js";
-import { createAdaptiveDebouncer } from "./adaptiveDebounce.js";
+import { createAdaptiveDebouncer, computeSmoothDisplay } from "./adaptiveDebounce.js";
 
 const FALLBACK_LANGUAGES = [
   { code: "en", label: "English", short: "EN" },
@@ -31,8 +31,9 @@ export function TranslateWorkspace({
   const [useCustomTarget, setUseCustomTarget] = useState(false);
 
   const [sourceText, setSourceText] = useState("");
-  const [outputText, setOutputText] = useState("");
-  const [pendingFresh, setPendingFresh] = useState(false); // true while prefilling replacement
+  // Double-buffered output for flicker-free LCP smooth streaming:
+  const [committedOutput, setCommittedOutput] = useState("");
+  const [incomingOutput, setIncomingOutput] = useState("");
   const [timings, setTimings] = useState(null);
   const [liveStats, setLiveStats] = useState(null);
   const [finishReason, setFinishReason] = useState(null);
@@ -40,7 +41,7 @@ export function TranslateWorkspace({
   const [error, setError] = useState("");
   const [copied, setCopied] = useState(false);
   const [history, setHistory] = useState([]);
-  const [lastDelayInfo, setLastDelayInfo] = useState(null);
+  const [cadenceInfo, setCadenceInfo] = useState(null);
 
   const debouncerRef = useRef(null);
   if (!debouncerRef.current) debouncerRef.current = createAdaptiveDebouncer();
@@ -49,7 +50,29 @@ export function TranslateWorkspace({
   const abortRef = useRef(null);
   const reqIdRef = useRef(0);
   const composingRef = useRef(false);
+  const cursorPosRef = useRef(null);
+  const inFlightTextRef = useRef("");
+  const inFlightHasTokRef = useRef(false);
+  const forceCatchUpRef = useRef(false);
+  const lastCompletedTextRef = useRef("");
   const lastCompletedKeyRef = useRef("");
+  // Mirror latest UI values in a ref so 0ms stream-completion catch-up always sees fresh state.
+  const latestRef = useRef({
+    sourceText: "",
+    sourceCode: "auto",
+    targetCode: languages[0]?.code || "en",
+    customTarget: "",
+    useCustomTarget: false,
+    liveMode: true,
+  });
+  latestRef.current = {
+    sourceText,
+    sourceCode,
+    targetCode,
+    customTarget,
+    useCustomTarget,
+    liveMode,
+  };
 
   function clearTimer() {
     if (timerRef.current) {
@@ -72,7 +95,6 @@ export function TranslateWorkspace({
     return languages.find((l) => l.code === code)?.label || code;
   }
 
-  // Keep selected codes valid when switching to a deployment with different languages.
   useEffect(() => {
     if (sourceCode !== "auto" && !languages.some((l) => l.code === sourceCode)) {
       setSourceCode("auto");
@@ -93,11 +115,13 @@ export function TranslateWorkspace({
   async function runTranslation(
     textRaw,
     {
-      srcCode = sourceCode,
-      dstCode = targetCode,
-      customDst = customTarget,
-      isCustomDst = useCustomTarget,
+      srcCode = latestRef.current.sourceCode,
+      dstCode = latestRef.current.targetCode,
+      customDst = latestRef.current.customTarget,
+      isCustomDst = latestRef.current.useCustomTarget,
       force = false,
+      abortExisting = true,
+      clearPrevious = false,
     } = {},
   ) {
     if (!deployment) {
@@ -108,9 +132,11 @@ export function TranslateWorkspace({
     const text = textRaw.trim();
     if (!text) {
       abortRef.current?.abort();
-      setOutputText("");
+      inFlightTextRef.current = "";
+      lastCompletedTextRef.current = "";
+      setCommittedOutput("");
+      setIncomingOutput("");
       setTimings(null);
-      setPendingFresh(false);
       lastCompletedKeyRef.current = "";
       return;
     }
@@ -120,10 +146,18 @@ export function TranslateWorkspace({
     const reqKey = `${deployment.url}|${sourceLabel}|${targetLabel}|${promptStyle}|${text}`;
     if (!force && reqKey === lastCompletedKeyRef.current) return;
 
-    // Cancel any stale in-flight request before launching the latest one.
-    abortRef.current?.abort();
+    if (abortRef.current) {
+      if (!force && inFlightTextRef.current === text) return;
+      if (!abortExisting) return;
+      abortRef.current.abort();
+      abortRef.current = null;
+    }
+
     const ctrl = new AbortController();
     abortRef.current = ctrl;
+    inFlightTextRef.current = text;
+    inFlightHasTokRef.current = false;
+    forceCatchUpRef.current = false;
     const myReqId = ++reqIdRef.current;
 
     const { system, messages } = buildTranslationRequest(promptStyle, {
@@ -136,8 +170,8 @@ export function TranslateWorkspace({
     setError("");
     setFinishReason(null);
     setStreaming(true);
-    // Double-buffered output: keep prior translation visible until the first new token arrives.
-    setPendingFresh(true);
+    if (clearPrevious) setCommittedOutput("");
+    setIncomingOutput("");
 
     const reqStart = performance.now();
     let firstTokAt = 0;
@@ -166,7 +200,11 @@ export function TranslateWorkspace({
         {
           system,
           messages,
-          opts: { upstream: deployment.url, model: deployment.modelId },
+          opts: {
+            upstream: deployment.url,
+            model: deployment.modelId,
+            cancelKey: "translate",
+          },
         },
         {
           signal: ctrl.signal,
@@ -176,11 +214,11 @@ export function TranslateWorkspace({
             if (content) {
               if (!firstTokAt) {
                 firstTokAt = performance.now();
-                setPendingFresh(false);
+                inFlightHasTokRef.current = true;
               }
               tokCount += 1;
               fullText += content;
-              setOutputText(fullText);
+              setIncomingOutput(fullText);
               paintStats();
             }
           },
@@ -204,8 +242,9 @@ export function TranslateWorkspace({
       clearInterval(ticker);
       if (reqIdRef.current === myReqId) {
         abortRef.current = null;
+        inFlightTextRef.current = "";
+        inFlightHasTokRef.current = false;
         setStreaming(false);
-        setPendingFresh(false);
         setLiveStats(null);
       }
     }
@@ -222,7 +261,11 @@ export function TranslateWorkspace({
     setFinishReason(finalMeta?.finish_reason || null);
 
     if (fullText && !streamErr) {
+      setCommittedOutput(fullText);
+      setIncomingOutput("");
+      lastCompletedTextRef.current = text;
       lastCompletedKeyRef.current = reqKey;
+
       const nowMs = Date.now();
       setHistory((prev) => {
         const entry = {
@@ -233,7 +276,6 @@ export function TranslateWorkspace({
           outputText: fullText,
           timings: finalTimings,
         };
-        // Coalesce incremental live-typing updates into the top history item instead of spamming.
         const head = prev[0];
         if (
           head &&
@@ -245,50 +287,99 @@ export function TranslateWorkspace({
         }
         return [entry, ...prev.slice(0, 14)];
       });
+
+      // Zero-latency catch-up: if the user typed more while this pass was streaming,
+      // immediately kick off the next pass when either (a) stop timer already expired
+      // (forceCatchUpRef) or (b) they hit a boundary / grew significantly.
+      const cur = latestRef.current;
+      const mustCatchUp = forceCatchUpRef.current;
+      forceCatchUpRef.current = false;
+      if (
+        cur.liveMode &&
+        !composingRef.current &&
+        cur.sourceText.trim() &&
+        cur.sourceText.trim() !== text &&
+        (mustCatchUp ||
+          debouncerRef.current.shouldCatchUpImmediately(cur.sourceText, text, {
+            cursorPos: cursorPosRef.current,
+          }))
+      ) {
+        clearTimer();
+        runTranslation(cur.sourceText, { abortExisting: false });
+      }
     }
   }
 
-  function scheduleLiveTranslation(nextText, inputType = "insertText") {
+  function scheduleLiveTranslation(nextText, inputType = "insertText", cursorPos = null) {
     clearTimer();
+    cursorPosRef.current = cursorPos;
     if (!liveMode || !deployment) return;
 
     if (!nextText.trim()) {
       abortRef.current?.abort();
-      setOutputText("");
+      inFlightTextRef.current = "";
+      lastCompletedTextRef.current = "";
+      setCommittedOutput("");
+      setIncomingOutput("");
       setTimings(null);
-      setPendingFresh(false);
-      setLastDelayInfo(null);
+      setCadenceInfo(null);
       lastCompletedKeyRef.current = "";
       return;
     }
 
-    const decision = debouncerRef.current.nextDelay(nextText, {
+    const plan = debouncerRef.current.planInput(nextText, {
       inputType,
+      cursorPos,
       composing: composingRef.current,
+      inFlight: Boolean(abortRef.current),
+      lastDispatchedText: inFlightTextRef.current || lastCompletedTextRef.current,
     });
-    if (!decision) return;
+    if (!plan) return;
 
-    setLastDelayInfo(decision);
-    if (decision.delayMs === 0) {
-      runTranslation(nextText);
-    } else {
-      timerRef.current = setTimeout(() => {
-        timerRef.current = null;
-        runTranslation(nextText);
-      }, decision.delayMs);
+    setCadenceInfo(plan);
+
+    // If user deleted a chunk of text that's currently streaming, cancel that obsolete
+    // stream immediately instead of wasting GPU finishing deleted words.
+    if (plan.cancelStaleNow && abortRef.current) {
+      abortRef.current.abort();
+      abortRef.current = null;
+      inFlightTextRef.current = "";
+      inFlightHasTokRef.current = false;
     }
+
+    // 1. Eager stream-ahead: start translating immediately while typing when server is idle!
+    if (plan.eagerNow) {
+      runTranslation(nextText, { abortExisting: plan.abortInFlight });
+      if (plan.stopDelayMs === 0) return;
+    }
+
+    // 2. Adaptive stop detector: guarantees the final text is ALWAYS translated.
+    //    If an older pass is still prefilling or clearly stale, abort it immediately;
+    //    if it's mid-decode and nearly identical, mark forceCatchUp so it lands + immediately catches up.
+    timerRef.current = setTimeout(() => {
+      timerRef.current = null;
+      const cur = latestRef.current.sourceText;
+      if (!cur.trim()) return;
+      const shouldAbortNow = plan.abortInFlight || !inFlightHasTokRef.current;
+      if (abortRef.current && !shouldAbortNow) {
+        forceCatchUpRef.current = true;
+        return;
+      }
+      runTranslation(cur, { abortExisting: true });
+    }, plan.stopDelayMs);
   }
 
   function triggerImmediate(overrides = {}, delayMs = 0) {
     clearTimer();
     const text = overrides.text !== undefined ? overrides.text : sourceText;
     if (!liveMode || !deployment || !text.trim()) return;
+    const opts = { ...overrides, abortExisting: true, clearPrevious: true };
     if (delayMs === 0) {
-      runTranslation(text, overrides);
+      runTranslation(text, opts);
     } else {
       timerRef.current = setTimeout(() => {
         timerRef.current = null;
-        runTranslation(text, overrides);
+        runTranslation(text, opts);
       }, delayMs);
     }
   }
@@ -299,20 +390,23 @@ export function TranslateWorkspace({
     abortRef.current?.abort();
     const nextSrc = targetCode;
     const nextDst = sourceCode;
+    const currentOut = (streaming && incomingOutput) ? incomingOutput : committedOutput;
     setSourceCode(nextSrc);
     setTargetCode(nextDst);
-    if (outputText.trim()) {
-      const nextText = outputText;
-      setSourceText(nextText);
+    if (currentOut.trim()) {
+      setSourceText(currentOut);
       lastCompletedKeyRef.current = "";
-      triggerImmediate({ text: nextText, srcCode: nextSrc, dstCode: nextDst });
+      triggerImmediate({ text: currentOut, srcCode: nextSrc, dstCode: nextDst });
     }
   }
 
+  const display = computeSmoothDisplay(committedOutput, incomingOutput, streaming);
+  const copyableText = (streaming && incomingOutput) ? incomingOutput : committedOutput;
+
   async function handleCopyOutput() {
-    if (!outputText) return;
+    if (!copyableText) return;
     try {
-      await navigator.clipboard.writeText(outputText);
+      await navigator.clipboard.writeText(copyableText);
       setCopied(true);
       setTimeout(() => setCopied(false), 1400);
     } catch { /* clipboard denied */ }
@@ -340,7 +434,7 @@ export function TranslateWorkspace({
           <button
             type="button"
             class={`hdr-btn${liveMode ? " has-value" : ""}`}
-            title="Translate automatically as you type with adaptive debouncing"
+            title="Stream translations eagerly as you type (adapts to your typing speed)"
             onClick={() => {
               clearTimer();
               setLiveMode((v) => !v);
@@ -424,7 +518,7 @@ export function TranslateWorkspace({
                       setCustomTarget(val);
                       setUseCustomTarget(active);
                       if (active) {
-                        triggerImmediate({ customDst: val, isCustomDst: true }, 420);
+                        triggerImmediate({ customDst: val, isCustomDst: true }, 380);
                       }
                     }}
                   />
@@ -446,11 +540,13 @@ export function TranslateWorkspace({
                     onClick={() => {
                       clearTimer();
                       abortRef.current?.abort();
+                      inFlightTextRef.current = "";
+                      lastCompletedTextRef.current = "";
                       setSourceText("");
-                      setOutputText("");
+                      setCommittedOutput("");
+                      setIncomingOutput("");
                       setTimings(null);
-                      setPendingFresh(false);
-                      setLastDelayInfo(null);
+                      setCadenceInfo(null);
                       lastCompletedKeyRef.current = "";
                     }}
                   >
@@ -462,7 +558,7 @@ export function TranslateWorkspace({
                 class="tr-textarea"
                 placeholder={
                   liveMode
-                    ? `Type or paste to translate to ${resolveTargetLabel()}…`
+                    ? `Start typing to translate live to ${resolveTargetLabel()}…`
                     : `Enter text to translate to ${resolveTargetLabel()}… (Enter to translate)`
                 }
                 value={sourceText}
@@ -474,26 +570,26 @@ export function TranslateWorkspace({
                   composingRef.current = false;
                   const val = e.currentTarget.value;
                   setSourceText(val);
-                  scheduleLiveTranslation(val, "insertCompositionText");
+                  scheduleLiveTranslation(val, "insertCompositionText", e.currentTarget.selectionStart);
                 }}
                 onInput={(e) => {
                   const val = e.currentTarget.value;
                   setSourceText(val);
-                  scheduleLiveTranslation(val, e.inputType || "insertText");
+                  scheduleLiveTranslation(val, e.inputType || "insertText", e.currentTarget.selectionStart);
                 }}
                 onKeyDown={(e) => {
                   if (e.key === "Enter" && !e.shiftKey && !composingRef.current) {
                     e.preventDefault();
                     clearTimer();
-                    runTranslation(sourceText, { force: true });
+                    runTranslation(sourceText, { force: true, abortExisting: true });
                   }
                 }}
               />
               <div class="tr-pane-ftr">
                 <span class="tr-char-count">
                   {sourceText.length} chars
-                  {liveMode && lastDelayInfo
-                    ? ` · auto ${lastDelayInfo.delayMs}ms`
+                  {liveMode && cadenceInfo
+                    ? ` · ${cadenceInfo.eagerNow ? "live" : `${cadenceInfo.stopDelayMs}ms`}`
                     : ""}
                 </span>
                 <button
@@ -505,7 +601,7 @@ export function TranslateWorkspace({
                     if (streaming) {
                       abortRef.current?.abort();
                     } else {
-                      runTranslation(sourceText, { force: true });
+                      runTranslation(sourceText, { force: true, abortExisting: true });
                     }
                   }}
                 >
@@ -518,23 +614,26 @@ export function TranslateWorkspace({
               <div class="tr-pane-hdr">
                 <span>
                   {resolveTargetLabel()}
-                  {pendingFresh && outputText ? (
-                    <span class="tr-updating"> · updating…</span>
+                  {streaming && display.softTail ? (
+                    <span class="tr-updating"> · syncing…</span>
                   ) : null}
                 </span>
                 <button
                   type="button"
                   class="tr-pane-action"
-                  disabled={!outputText}
+                  disabled={!copyableText}
                   onClick={handleCopyOutput}
                 >
                   {copied ? "Copied" : "Copy"}
                 </button>
               </div>
-              <div
-                class={`tr-output${streaming && !pendingFresh ? " streaming" : ""}${pendingFresh && outputText ? " stale" : ""}`}
-              >
-                {outputText || (
+              <div class={`tr-output${display.showCursor ? " streaming" : ""}`}>
+                {display.confirmed || display.softTail ? (
+                  <>
+                    <span>{display.confirmed}</span>
+                    {display.softTail && <span class="tr-soft-tail">{display.softTail}</span>}
+                  </>
+                ) : (
                   <span class="tr-placeholder">
                     {streaming ? "Translating…" : "Translation will appear here"}
                   </span>
@@ -568,8 +667,11 @@ export function TranslateWorkspace({
                     onClick={() => {
                       clearTimer();
                       abortRef.current?.abort();
+                      inFlightTextRef.current = "";
+                      lastCompletedTextRef.current = item.sourceText.trim();
                       setSourceText(item.sourceText);
-                      setOutputText(item.outputText);
+                      setCommittedOutput(item.outputText);
+                      setIncomingOutput("");
                       setTimings(item.timings);
                       lastCompletedKeyRef.current = `${deployment?.url || ""}|${item.sourceLabel}|${item.targetLabel}|${promptStyle}|${item.sourceText.trim()}`;
                     }}

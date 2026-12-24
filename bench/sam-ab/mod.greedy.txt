@@ -1,0 +1,30 @@
+# Longest Increasing Subsequence — O(n log n) with Path Reconstruction
+
+## Algorithm Overview
+
+The classic patience-sorting approach maintains a `tails` array where `tails[i]` stores the index of the smallest element that can end an increasing subsequence of length `i+1`. By storing **indices** (not just values) and tracking **predecessors**, we can reconstruct the actual subsequence.
+
+```python
+from bisect import bisect_right
+from typing import List
+
+
+def longest_increasing_subsequence(nums: List[int]) -> List[int]:
+    """
+    Compute the longest strictly increasing subsequence in O(n log n).
+
+    Returns the actual subsequence (not just its length).
+
+    Algorithm:
+        - Maintain `tails`, where tails[i] = index into `nums` of the smallest
+          value that ends an increasing subsequence of length i+1.
+        - Maintain `predecessor`, where predecessor[j] =
+---SEP---
+```python
+def add_all(xs: list[int]) -> int:
+    total = 0
+    for x in xs:
+        total += x
+    return total
+```
+---SEP---

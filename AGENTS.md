@@ -58,9 +58,9 @@ patches/README.md (one row per shipped patch, with kill switches).
   time inside fused packs (the "184 µs router top-k" was really the expert gate/up kernel). Use it for
   attribution only; confirm with end-to-end timings or a knockout (make a kernel return early, time the step).
 
-## Current numbers (2026-12-22, shipped = series 0001–0047 + V2 on-policy distilled AD-IQ2_XS MTP head)
+## Current numbers (2026-12-23, shipped = series 0001–0048 + V2/V3-KO on-policy distilled AD-IQ2_XS MTP heads)
 Short-ctx `main_tg_tps` ≈ **106.4** (peak **107.0**; `bench/w4-ship44-ab` `105.85 → 106.40`, `T=0` `110.48 → 111.53`,
-`write@0` `128.1`, `edit` `196.9`; `bench/mtp-distill-v2-ab` `100.70 stock → 102.87 v1 → 105.63 v2`, +18.7% over 0026).
+`write@0` `128.1`, `edit` `196.9`; `0048` `ngram-sam` `edit@1` `186.6 → 196.0–199.4` [+5–7%], accept `81.6% → 91.3–92.4%`, ~50 KB RAM; `bench/mtp-distill-v2-ab` `100.70 stock → 102.87 v1 → 105.63 v2`, +18.7% over 0026).
 Translate (`PROFILE=translate`, `0047` + V3-KO MTP head, `bench/mtp-distill-v3-ko/m4pro-ab`, 2 interleaved rounds):
 median TTFT **`161.6 ms`** (down from `196.6 ms` pre-0047), total median **`485.8 ms`** (down from `2,351 ms` thinking baseline),
 decode **`98.3 t/s`** (`+5.6%` vs V2; **KO `80.6 → 90.0 t/s` [+11.7%]**, **EN `111.9 → 120.5 t/s` [+7.7%]**, **para `92.8 → 100.5 t/s` [+8.4%]**);

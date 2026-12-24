@@ -921,6 +921,7 @@ html, body, #app {
   transition: opacity .12s;
 }
 .tr-output.stale { opacity: 0.6; }
+.tr-soft-tail { opacity: 0.52; transition: opacity .12s; }
 .tr-updating { color: var(--text-dim); font-weight: 400; font-size: 11.5px; }
 .tr-placeholder { color: var(--text-dim); }
 

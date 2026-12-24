@@ -12,6 +12,11 @@ function parseUpstreamError(status, rawText) {
 }
 
 export function createChatProxy({ resolveUpstream, defaultModel, saveSession }) {
+  // Tracks active upstream requests by optional `opts.cancelKey` (e.g. "translate")
+  // so a newer request synchronously aborts any superseded upstream request even
+  // if the browser's TCP FIN hasn't been processed yet.
+  const activeByKey = new Map();
+
   return async function proxyChatCompletion(
     req,
     res,
@@ -20,6 +25,7 @@ export function createChatProxy({ resolveUpstream, defaultModel, saveSession }) 
     { appendMsg = true, session = null, onBeforeErrorRollback = null } = {},
   ) {
     const targetUpstream = resolveUpstream(opts?.upstream);
+    const cancelKey = opts?.cancelKey ? `${targetUpstream}|${opts.cancelKey}` : null;
 
     // Only pass sampling overrides when explicitly supplied so llama-server's
     // active deployment profile defaults (temperature, top_p, etc.) apply.
@@ -45,9 +51,24 @@ export function createChatProxy({ resolveUpstream, defaultModel, saveSession }) 
     });
 
     const abort = new AbortController();
+    let reader = null;
+    const cancelUpstream = () => {
+      if (!abort.signal.aborted) abort.abort();
+      if (reader) {
+        reader.cancel().catch(() => {});
+        reader = null;
+      }
+    };
+
+    if (cancelKey) {
+      const prev = activeByKey.get(cancelKey);
+      if (prev) prev();
+      activeByKey.set(cancelKey, cancelUpstream);
+    }
+
     // Listen on `res` close (not `req` close, which fires once the POST body is read in Node 18+).
     res.on("close", () => {
-      if (!res.writableEnded) abort.abort();
+      if (!res.writableEnded) cancelUpstream();
     });
 
     let upstream;
@@ -59,6 +80,13 @@ export function createChatProxy({ resolveUpstream, defaultModel, saveSession }) 
         signal: abort.signal,
       });
     } catch (e) {
+      if (cancelKey && activeByKey.get(cancelKey) === cancelUpstream) {
+        activeByKey.delete(cancelKey);
+      }
+      if (abort.signal.aborted) {
+        if (!res.writableEnded) res.end();
+        return;
+      }
       if (onBeforeErrorRollback) await onBeforeErrorRollback();
       if (!res.writableEnded) {
         res.write(`event: error\ndata: ${JSON.stringify({ error: `Upstream unreachable (${targetUpstream}): ${e.message}` })}\n\n`);
@@ -68,6 +96,9 @@ export function createChatProxy({ resolveUpstream, defaultModel, saveSession }) 
     }
 
     if (!upstream.ok) {
+      if (cancelKey && activeByKey.get(cancelKey) === cancelUpstream) {
+        activeByKey.delete(cancelKey);
+      }
       const errText = await upstream.text().catch(() => upstream.statusText);
       if (onBeforeErrorRollback) await onBeforeErrorRollback();
       if (!res.writableEnded) {
@@ -84,7 +115,7 @@ export function createChatProxy({ resolveUpstream, defaultModel, saveSession }) 
     let streamError = null;
     let ttftMs = null;
 
-    const reader = upstream.body.getReader();
+    reader = upstream.body.getReader();
     const decoder = new TextDecoder();
     let buf = "";
 
@@ -131,6 +162,14 @@ export function createChatProxy({ resolveUpstream, defaultModel, saveSession }) 
         if (!res.writableEnded) {
           res.write(`event: error\ndata: ${JSON.stringify({ error: `Stream interrupted: ${e.message}` })}\n\n`);
         }
+      }
+    } finally {
+      if (reader) {
+        reader.cancel().catch(() => {});
+        reader = null;
+      }
+      if (cancelKey && activeByKey.get(cancelKey) === cancelUpstream) {
+        activeByKey.delete(cancelKey);
       }
     }
 

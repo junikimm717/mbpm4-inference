@@ -1,0 +1,452 @@
+From 6a184fbb0b83842a5c91417d0d329bf807338956 Mon Sep 17 00:00:00 2001
+From: Juni Kim <junikimm717@gmail.com>
+Date: Wed, 23 Dec 2026 14:00:57 -0500
+Subject: [PATCH] common : add ngram-sam suffix-automaton speculative drafter
+ (SamLookup)
+
+---
+ common/arg.cpp         |  31 +++++
+ common/common.h        |   8 ++
+ common/speculative.cpp | 294 ++++++++++++++++++++++++++++++++++++++++-
+ 3 files changed, 332 insertions(+), 1 deletion(-)
+
+diff --git a/common/arg.cpp b/common/arg.cpp
+index 15c6fd6..fa7e226 100644
+--- a/common/arg.cpp
++++ b/common/arg.cpp
+@@ -4484,6 +4484,37 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+         }
+     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
+ 
++    add_opt(common_arg(
++        {"--spec-ngram-sam-n-match"}, "N",
++        string_format("minimum suffix match length for ngram-sam suffix automaton (default: %d)", params.speculative.ngram_sam.n_match),
++        [](common_params & params, int value) {
++            if (value < 2 || value > 1024) {
++                throw std::invalid_argument("ngram-sam n-match must be between 2 and 1024 inclusive");
++            }
++            params.speculative.ngram_sam.n_match = value;
++        }
++    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
++    add_opt(common_arg(
++        {"--spec-ngram-sam-n-min"}, "N",
++        string_format("minimum draft tokens for ngram-sam suffix automaton (default: %d)", params.speculative.ngram_sam.n_min),
++        [](common_params & params, int value) {
++            if (value < 1 || value > 1024) {
++                throw std::invalid_argument("ngram-sam n-min must be between 1 and 1024 inclusive");
++            }
++            params.speculative.ngram_sam.n_min = value;
++        }
++    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
++    add_opt(common_arg(
++        {"--spec-ngram-sam-n-max"}, "N",
++        string_format("maximum burst draft tokens for ngram-sam suffix automaton (default: %d)", params.speculative.ngram_sam.n_max),
++        [](common_params & params, int value) {
++            if (value < 1 || value > 1024) {
++                throw std::invalid_argument("ngram-sam n-max must be between 1 and 1024 inclusive");
++            }
++            params.speculative.ngram_sam.n_max = value;
++        }
++    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
++
+     add_opt(common_arg(
+         {"--spec-ngram-simple-size-n"}, "N",
+         string_format("ngram size N for ngram-simple speculative decoding, length of lookup n-gram (default: %d)", params.speculative.ngram_simple.size_n),
+diff --git a/common/common.h b/common/common.h
+index 57c1e6f..2dbdefb 100644
+--- a/common/common.h
++++ b/common/common.h
+@@ -191,6 +191,7 @@ enum common_speculative_type {
+     COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K,    // self-speculative decoding with n-gram keys only
+     COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V,  // self-speculative decoding with n-gram keys and 4 m-gram values
+     COMMON_SPECULATIVE_TYPE_NGRAM_MOD,
++    COMMON_SPECULATIVE_TYPE_NGRAM_SAM,      // suffix-automaton exact longest-suffix lookup (SamLookup)
+     COMMON_SPECULATIVE_TYPE_NGRAM_CACHE,    // self-speculative decoding with 3-level n-gram cache
+     COMMON_SPECULATIVE_TYPE_COUNT           // number of types, unknown type
+ };
+@@ -389,6 +390,12 @@ struct common_params_speculative_ngram_mod {
+     int32_t n_min = 48;
+ };
+ 
++struct common_params_speculative_ngram_sam {
++    int32_t n_match = 16;
++    int32_t n_min   = 48;
++    int32_t n_max   = 64;
++};
++
+ struct common_params_speculative_ngram_map {
+     uint16_t size_n   = 12; // ngram size for lookup
+     uint16_t size_m   = 48; // mgram size for speculative tokens
+@@ -410,6 +417,7 @@ struct common_params_speculative {
+     common_params_speculative_draft draft;
+ 
+     common_params_speculative_ngram_mod ngram_mod;
++    common_params_speculative_ngram_sam ngram_sam;
+     common_params_speculative_ngram_map ngram_simple;
+     common_params_speculative_ngram_map ngram_map_k;
+     common_params_speculative_ngram_map ngram_map_k4v;
+diff --git a/common/speculative.cpp b/common/speculative.cpp
+index 9bcc25f..bd472f1 100644
+--- a/common/speculative.cpp
++++ b/common/speculative.cpp
+@@ -14,11 +14,13 @@
+ #include <algorithm>
+ #include <cassert>
+ #include <cmath>
++#include <cstdlib>
+ #include <cstring>
+ #include <fstream>
+ #include <iomanip>
+ #include <map>
+ #include <random>
++#include <unordered_map>
+ #include <cinttypes>
+ 
+ #define SPC_DBG(fmt, ...) LOG_DBG("spec %12.*s: " fmt, 12, __func__, __VA_ARGS__)
+@@ -83,6 +85,7 @@ const std::map<std::string, common_speculative_type> common_speculative_type_fro
+     {"ngram-map-k",    COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K},
+     {"ngram-map-k4v",  COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V},
+     {"ngram-mod",      COMMON_SPECULATIVE_TYPE_NGRAM_MOD},
++    {"ngram-sam",      COMMON_SPECULATIVE_TYPE_NGRAM_SAM},
+     {"ngram-cache",    COMMON_SPECULATIVE_TYPE_NGRAM_CACHE}
+ };
+ 
+@@ -2801,6 +2804,284 @@ struct common_speculative_impl_ngram_mod : public common_speculative_impl {
+     }
+ };
+ 
++// Suffix-Automaton exact longest-suffix lookup (SamLookup) with adaptive burst window.
++// O(1) amortized extend per committed token, zero hash collisions, freshest-occurrence tracking.
++struct common_speculative_impl_ngram_sam : public common_speculative_impl {
++    common_params_speculative_ngram_sam params;
++
++    int32_t min_match_greedy  = 16;
++    int32_t min_match_sampled = 20;
++
++    struct sam_automaton {
++        static constexpr uint32_t NONE = 0xFFFFFFFFu;
++
++        struct state {
++            int32_t  len         = 0;
++            int32_t  link        = -1;
++            uint32_t endpos      = 0; // 1-based end position of freshest occurrence
++            uint32_t prev_endpos = 0; // 1-based end position of previous occurrence (< endpos)
++            std::unordered_map<llama_token, int32_t> next;
++        };
++
++        std::vector<state>       st;
++        std::vector<llama_token> tok;
++        int32_t                  last = 0;
++
++        sam_automaton() { clear(); }
++
++        void clear() {
++            st.clear();
++            st.push_back(state{0, -1, 0, 0, {}});
++            tok.clear();
++            last = 0;
++        }
++
++        void extend(llama_token c) {
++            const uint32_t pos = static_cast<uint32_t>(tok.size()) + 1u;
++            tok.push_back(c);
++            const int32_t cur = static_cast<int32_t>(st.size());
++            st.push_back(state{st[last].len + 1, 0, pos, 0, {}});
++
++            int32_t p = last;
++            while (p != -1 && st[p].next.find(c) == st[p].next.end()) {
++                st[p].next[c] = cur;
++                p = st[p].link;
++            }
++            if (p == -1) {
++                st[cur].link = 0;
++            } else {
++                const int32_t q = st[p].next[c];
++                if (st[p].len + 1 == st[q].len) {
++                    st[cur].link = q;
++                } else {
++                    const int32_t clone = static_cast<int32_t>(st.size());
++                    st.push_back(st[q]);
++                    st[clone].len = st[p].len + 1;
++                    while (p != -1) {
++                        auto it = st[p].next.find(c);
++                        if (it == st[p].next.end() || it->second != q) break;
++                        it->second = clone;
++                        p = st[p].link;
++                    }
++                    st[q].link = st[cur].link = clone;
++                }
++            }
++            // Propagate freshest endpos (preserving prev_endpos) up the suffix link chain
++            for (int32_t u = st[cur].link; u > 0 && st[u].endpos < pos; u = st[u].link) {
++                st[u].prev_endpos = st[u].endpos;
++                st[u].endpos = pos;
++            }
++            last = cur;
++        }
++
++        // Find longest matching suffix of `tok` occurring strictly earlier in `tok`.
++        // Returns 0-based index `ep` where `tok[ep]` is the first draft token after the match.
++        uint32_t find_latest(uint32_t min_match, uint32_t & out_len) const {
++            out_len = 0;
++            const size_t hs = tok.size();
++            if (hs < min_match + 1 || st.size() <= 1) {
++                return NONE;
++            }
++            const size_t win   = std::min<size_t>(hs, 64);
++            const size_t start = hs - win;
++            int32_t  v = 0;
++            uint32_t l = 0;
++            for (size_t i = start; i < hs; ++i) {
++                const llama_token c = tok[i];
++                while (v != 0 && st[v].next.find(c) == st[v].next.end()) {
++                    v = st[v].link;
++                    l = static_cast<uint32_t>(st[v].len);
++                }
++                auto it = st[v].next.find(c);
++                if (it != st[v].next.end()) {
++                    v = it->second;
++                    l++;
++                } else {
++                    v = 0;
++                    l = 0;
++                }
++            }
++            const uint32_t hs32 = static_cast<uint32_t>(hs);
++            while (v > 0 && l >= min_match) {
++                const uint32_t ep = (st[v].endpos < hs32) ? st[v].endpos : st[v].prev_endpos;
++                if (ep > 0 && ep < hs32) {
++                    out_len = l;
++                    return ep;
++                }
++                v = st[v].link;
++                l = static_cast<uint32_t>(st[v].len);
++            }
++            return NONE;
++        }
++    };
++
++    struct seq_info {
++        sam_automaton sam;
++        int32_t pl_win       = 16;
++        size_t  n_draft_last = 0;
++    };
++
++    std::vector<seq_info> sinfos;
++
++    common_speculative_impl_ngram_sam(
++            const common_params_speculative & params,
++            uint32_t n_seq)
++        : common_speculative_impl(COMMON_SPECULATIVE_TYPE_NGRAM_SAM, n_seq, params.ngram_sam.n_max)
++        , params(params.ngram_sam)
++        , min_match_greedy(params.ngram_sam.n_match)
++        , min_match_sampled(std::max(params.ngram_sam.n_match, 20)) {
++        if (const char * v = std::getenv("LLAMA_SPEC_SAM_MIN_MATCH")) {
++            const int parsed = std::atoi(v);
++            if (parsed >= 2 && parsed <= 1024) {
++                min_match_greedy = parsed;
++            }
++        }
++        if (const char * v = std::getenv("LLAMA_SPEC_SAM_MIN_MATCH_SAMPLED")) {
++            const int parsed = std::atoi(v);
++            if (parsed >= 2 && parsed <= 1024) {
++                min_match_sampled = parsed;
++            }
++        }
++        if (const char * v = std::getenv("LLAMA_SPEC_SAM_MAX_DRAFT")) {
++            const int parsed = std::atoi(v);
++            if (parsed >= 1 && parsed <= 1024) {
++                this->params.n_max = parsed;
++                this->n_max = parsed;
++            }
++        }
++
++        SPC_TRC("%s", "adding speculative implementation 'ngram-sam'\n");
++        SPC_TRC("- n_match_greedy=%d, n_match_sampled=%d, n_min=%d, n_max=%d\n",
++                min_match_greedy, min_match_sampled, this->params.n_min, this->params.n_max);
++
++        sinfos.resize(n_seq);
++    }
++
++    void begin(llama_seq_id seq_id, const llama_tokens & prompt) override {
++        auto & sinfo = sinfos[seq_id];
++        sinfo.sam.clear();
++        sinfo.pl_win = std::min(this->params.n_max, 16);
++        sinfo.n_draft_last = 0;
++        sinfo.sam.st.reserve(prompt.size() * 2 + 256);
++        sinfo.sam.tok.reserve(prompt.size() + 256);
++        for (const llama_token t : prompt) {
++            sinfo.sam.extend(t);
++        }
++    }
++
++    void sync_history(seq_info & sinfo, const llama_tokens & prompt, llama_token id_last) {
++        auto & sam = sinfo.sam;
++        const size_t p_sz = prompt.size();
++        const size_t s_sz = sam.tok.size();
++
++        bool need_rebuild = false;
++        if (s_sz > p_sz + 1) {
++            need_rebuild = true;
++        } else if (s_sz > 0) {
++            const size_t check = std::min(s_sz, p_sz);
++            if (check > 0 && (sam.tok[0] != prompt[0] || sam.tok[check - 1] != prompt[check - 1])) {
++                need_rebuild = true;
++            }
++            if (s_sz == p_sz + 1 && sam.tok[p_sz] != id_last) {
++                need_rebuild = true;
++            }
++        }
++
++        if (need_rebuild) {
++            sam.clear();
++            sinfo.pl_win = std::min(this->params.n_max, 16);
++            sam.st.reserve(p_sz * 2 + 256);
++            sam.tok.reserve(p_sz + 256);
++            for (const llama_token t : prompt) {
++                sam.extend(t);
++            }
++            sam.extend(id_last);
++            return;
++        }
++
++        for (size_t i = s_sz; i < p_sz; ++i) {
++            sam.extend(prompt[i]);
++        }
++        if (sam.tok.size() == p_sz) {
++            sam.extend(id_last);
++        }
++    }
++
++    void draft_one(llama_seq_id seq_id, common_speculative_draft_params & dp) {
++        auto & sinfo  = sinfos[seq_id];
++        auto & result = *dp.result;
++        const auto & prompt = *dp.prompt;
++
++        sinfo.n_draft_last = 0;
++        sync_history(sinfo, prompt, dp.id_last);
++
++        const int32_t min_match = (dp.temp > 0.0f) ? min_match_sampled : min_match_greedy;
++        uint32_t match_len = 0;
++        const uint32_t ep = sinfo.sam.find_latest(static_cast<uint32_t>(min_match), match_len);
++        if (ep == sam_automaton::NONE) {
++            return;
++        }
++
++        const int32_t hs    = static_cast<int32_t>(sinfo.sam.tok.size());
++        const int32_t avail = hs - static_cast<int32_t>(ep);
++        if (avail < params.n_min) {
++            return;
++        }
++
++        const int32_t cap_max = (dp.n_max > 0) ? std::min(params.n_max, dp.n_max) : params.n_max;
++        if (cap_max < params.n_min) {
++            return;
++        }
++
++        if (match_len >= 8 && avail >= 32) {
++            sinfo.pl_win = std::max(sinfo.pl_win, std::min(48, cap_max));
++        } else if (match_len >= 5 && avail >= 16) {
++            sinfo.pl_win = std::max(sinfo.pl_win, std::min(24, cap_max));
++        }
++
++        const int32_t n_draft = std::min({ sinfo.pl_win, avail, cap_max });
++        if (n_draft < params.n_min) {
++            return;
++        }
++
++        result.resize(static_cast<size_t>(n_draft));
++        for (int32_t i = 0; i < n_draft; ++i) {
++            result[static_cast<size_t>(i)] = sinfo.sam.tok[static_cast<size_t>(ep + i)];
++        }
++        sinfo.n_draft_last = result.size();
++    }
++
++    bool process(const common_batch & /*batch*/) override {
++        return true;
++    }
++
++    void draft(common_speculative_draft_params_vec & dparams) override {
++        assert(dparams.size() == n_seq);
++        for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
++            auto & dp = dparams[seq_id];
++            if (!dp.drafting) {
++                continue;
++            }
++            draft_one(seq_id, dp);
++        }
++    }
++
++    void accept(llama_seq_id seq_id, uint16_t n_accepted, bool is_other) override {
++        auto & sinfo = sinfos[seq_id];
++        if (is_other) {
++            sinfo.pl_win = std::min(params.n_max, 16);
++            return;
++        }
++        if (sinfo.n_draft_last > 0) {
++            if (n_accepted >= sinfo.n_draft_last) {
++                sinfo.pl_win = std::min(params.n_max, sinfo.pl_win * 2);
++            } else if (static_cast<size_t>(n_accepted) * 2 < sinfo.n_draft_last) {
++                sinfo.pl_win = std::max(std::min(params.n_max, 8), sinfo.pl_win / 2);
++            }
++        }
++    }
++};
++
+ struct common_speculative_impl_ngram_cache : public common_speculative_impl {
+     common_params_speculative_ngram_cache params;
+ 
+@@ -3018,6 +3299,7 @@ std::string common_speculative_type_to_str(common_speculative_type type) {
+         case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K:    return "ngram-map-k";
+         case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V:  return "ngram-map-k4v";
+         case COMMON_SPECULATIVE_TYPE_NGRAM_MOD:      return "ngram-mod";
++        case COMMON_SPECULATIVE_TYPE_NGRAM_SAM:      return "ngram-sam";
+         case COMMON_SPECULATIVE_TYPE_NGRAM_CACHE:    return "ngram-cache";
+         default:                                     return "unknown";
+     }
+@@ -3119,6 +3401,9 @@ int32_t common_speculative_n_max(const common_params_speculative * spec) {
+             case COMMON_SPECULATIVE_TYPE_NGRAM_MOD:
+                 n_max = std::max(n_max, std::max(0, spec->ngram_mod.n_max));
+                 break;
++            case COMMON_SPECULATIVE_TYPE_NGRAM_SAM:
++                n_max = std::max(n_max, std::max(0, spec->ngram_sam.n_max));
++                break;
+             case COMMON_SPECULATIVE_TYPE_NGRAM_CACHE:
+                 n_max = std::max(n_max, (int32_t) 8);
+                 break;
+@@ -3411,10 +3696,11 @@ common_speculative * common_speculative_init(common_params_speculative & params,
+         };
+ 
+         // when adding a new type - update here the logic above
+-        static_assert(COMMON_SPECULATIVE_TYPE_COUNT == 13);
++        static_assert(COMMON_SPECULATIVE_TYPE_COUNT == 14);
+ 
+         // this list here defines the priority of the speculators
+         // the one with highest priority are listed first
++        add_config_if_enabled(COMMON_SPECULATIVE_TYPE_NGRAM_SAM);
+         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE);
+         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K);
+         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V);
+@@ -3522,6 +3808,11 @@ common_speculative * common_speculative_init(common_params_speculative & params,
+                         std::make_unique<common_speculative_impl_ngram_mod>(config.params, n_seq));
+                 break;
+             }
++            case COMMON_SPECULATIVE_TYPE_NGRAM_SAM: {
++                impls.push_back(
++                        std::make_unique<common_speculative_impl_ngram_sam>(config.params, n_seq));
++                break;
++            }
+             case COMMON_SPECULATIVE_TYPE_NGRAM_CACHE: {
+                 impls.push_back(create_state_ngram_cache(config, n_seq));
+                 break;
+@@ -3544,6 +3835,7 @@ common_speculative * common_speculative_init(common_params_speculative & params,
+             case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K:
+             case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V:
+             case COMMON_SPECULATIVE_TYPE_NGRAM_MOD:
++            case COMMON_SPECULATIVE_TYPE_NGRAM_SAM:
+             case COMMON_SPECULATIVE_TYPE_NGRAM_CACHE:
+                 return false;
+             default:
+-- 
+2.50.1 (Apple Git-155)
+
