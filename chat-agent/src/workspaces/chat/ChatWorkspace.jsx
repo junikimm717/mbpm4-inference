@@ -3,6 +3,7 @@ import { api, streamSSE } from "../../lib/api.js";
 import { createTurnTracker } from "../../lib/telemetry.js";
 import { extractPlainText } from "../../lib/format.js";
 import { ErrorBanner } from "../../components/ErrorBanner.jsx";
+import { HwStatus } from "../../components/HwStatus.jsx";
 import { MarkdownView } from "../../components/MarkdownView.jsx";
 import { MetricsLine } from "../../components/MetricsLine.jsx";
 import { ImageLightbox } from "../../components/ImageLightbox.jsx";
@@ -513,6 +514,7 @@ export function ChatWorkspace({
           </div>
 
           <div class="chat-header-right">
+            <HwStatus streaming={streaming} />
             {nativeWorkspace && nativeWorkspace.id !== "chat" && (
               <button
                 type="button"

@@ -18,6 +18,8 @@ async function requestJSON(url, init = {}) {
 export const api = {
   getHealth: () => requestJSON("/api/health"),
 
+  getTelemetry: () => requestJSON("/api/telemetry"),
+
   listSessions: () => requestJSON("/api/sessions"),
 
   getSession: (id) => requestJSON(`/api/sessions/${encodeURIComponent(id)}`),

@@ -110,6 +110,40 @@ html, body, #app {
   vertical-align: middle;
 }
 
+.hw-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--text-dim);
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: transparent;
+  white-space: nowrap;
+}
+.hw-pill.warn {
+  color: var(--warn);
+  border-color: rgba(245, 185, 66, 0.35);
+  background: rgba(245, 185, 66, 0.08);
+}
+.hw-pill.err {
+  color: var(--err);
+  border-color: rgba(248, 113, 113, 0.4);
+  background: rgba(248, 113, 113, 0.1);
+}
+.hw-alert { font-weight: 600; }
+
+.msg-meta .meta-warn {
+  color: var(--warn);
+  background: rgba(245, 185, 66, 0.12);
+  border: 1px solid rgba(245, 185, 66, 0.3);
+  border-radius: 4px;
+  padding: 0 5px;
+  line-height: 1.5;
+}
+
 .status-dot {
   width: 6px;
   height: 6px;

@@ -10,6 +10,7 @@ import { fileURLToPath } from "node:url";
 import { parseUpstreams, probeAllUpstreams } from "./deployments.mjs";
 import { createSessionStore, validId, maybeAutoTitle } from "./sessions.mjs";
 import { createChatProxy } from "./proxy.mjs";
+import { getHwSnapshot } from "./turn-log.mjs";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const ROOT = resolve(__dirname, "..");
@@ -101,6 +102,11 @@ const server = createServer(async (req, res) => {
     // ── Health & deployments ────────────────────────────────────────────
     if (path === "/api/health" && method === "GET") {
       return sendJSON(res, await probeAllUpstreams(UPSTREAMS, DEFAULT_MODEL));
+    }
+
+    if (path === "/api/telemetry" && method === "GET") {
+      const snap = await getHwSnapshot({ maxAgeMs: 1500 });
+      return sendJSON(res, snap || { ok: false });
     }
 
     // ── Stateless stream (temporary chat, translation workspace, etc.) ──

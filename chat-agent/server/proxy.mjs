@@ -2,6 +2,7 @@
  * Streaming OpenAI-compatible SSE proxy to local llama-server deployments.
  */
 import { createTurnTracker } from "./telemetry.mjs";
+import { computeHwDelta, getHwSnapshot, logTurnRecord } from "./turn-log.mjs";
 
 function parseUpstreamError(status, rawText) {
   try {
@@ -44,6 +45,7 @@ export function createChatProxy({ resolveUpstream, defaultModel, saveSession }) 
     if (opts?.minP !== undefined) payload.min_p = opts.minP;
 
     const t0 = Date.now();
+    const startHwPromise = getHwSnapshot({ maxAgeMs: 400 }).catch(() => null);
     res.writeHead(200, {
       "content-type": "text/event-stream; charset=utf-8",
       "cache-control": "no-cache",
@@ -116,6 +118,8 @@ export function createChatProxy({ resolveUpstream, defaultModel, saveSession }) 
     let finishReason = null;
     let streamError = null;
     let ttftMs = null;
+    let thinkStart = null;
+    let thinkEnd = null;
 
     reader = upstream.body.getReader();
     const decoder = new TextDecoder();
@@ -146,9 +150,17 @@ export function createChatProxy({ resolveUpstream, defaultModel, saveSession }) 
             }
             const delta = chunk.choices?.[0]?.delta;
             if (delta?.reasoning_content || delta?.content) {
-              if (ttftMs === null) ttftMs = Date.now() - t0;
-              if (delta.reasoning_content) fullReasoning += delta.reasoning_content;
-              if (delta.content) fullText += delta.content;
+              const nowMs = Date.now();
+              if (ttftMs === null) ttftMs = nowMs - t0;
+              if (delta.reasoning_content) {
+                if (thinkStart === null) thinkStart = nowMs;
+                thinkEnd = nowMs;
+                fullReasoning += delta.reasoning_content;
+              }
+              if (delta.content) {
+                if (thinkStart !== null && thinkEnd === null) thinkEnd = nowMs;
+                fullText += delta.content;
+              }
               if (!res.writableEnded) res.write(`data: ${raw}\n\n`);
             }
             const t = chunk.timings || chunk.usage?.timings;
@@ -180,16 +192,41 @@ export function createChatProxy({ resolveUpstream, defaultModel, saveSession }) 
     }
 
     const elapsed = Date.now() - t0;
+    const thinkMs = thinkStart !== null && thinkEnd !== null ? Math.max(0, thinkEnd - thinkStart) : 0;
     const extra = tracker.finalize(Boolean(fullReasoning && !fullText));
+    const [startHw, endHw] = await Promise.all([
+      startHwPromise,
+      getHwSnapshot({ maxAgeMs: 250 }).catch(() => null),
+    ]);
+    const hwDelta = computeHwDelta(startHw, endHw);
     const enrichedTimings = timings
       ? {
           ...timings,
           ...(extra.gear_hist ? { gear_hist: extra.gear_hist } : {}),
           ...(extra.series ? { series: extra.series } : {}),
+          ...(hwDelta ? { hw_delta: hwDelta } : {}),
+          ...(thinkMs > 0 ? { think_ms: thinkMs } : {}),
           elapsed_ms: elapsed,
           ttft_ms: ttftMs,
         }
-      : { elapsed_ms: elapsed, ttft_ms: ttftMs };
+      : { elapsed_ms: elapsed, ttft_ms: ttftMs, ...(hwDelta ? { hw_delta: hwDelta } : {}) };
+
+    logTurnRecord({
+      upstream: targetUpstream,
+      model: payload.model,
+      messages,
+      opts,
+      timings: enrichedTimings,
+      elapsedMs: elapsed,
+      ttftMs,
+      thinkMs,
+      reasoningChars: fullReasoning.length,
+      contentChars: fullText.length,
+      finishReason: abort.signal.aborted ? "aborted" : finishReason,
+      cancelled: abort.signal.aborted,
+      error: streamError,
+      hwDelta,
+    });
 
     if (session && appendMsg && (fullText || fullReasoning || !streamError)) {
       const asstMsg = {

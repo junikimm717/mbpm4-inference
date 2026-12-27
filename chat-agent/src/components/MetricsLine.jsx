@@ -103,6 +103,11 @@ export function MetricsLine({
     ? fmtRate((1000 * timings.prompt_n) / timings.prompt_ms)
     : null;
   const spec = specStats(timings);
+  const hw = timings.hw_delta || null;
+  const hwFlags = [];
+  if (hw?.llama_disk_read_mb >= 25) hwFlags.push(`SSD +${Math.round(hw.llama_disk_read_mb)}M`);
+  if (hw?.thermal_max && hw.thermal_max !== "nominal") hwFlags.push(`therm:${hw.thermal_max}`);
+  if (hw?.pressure_max && hw.pressure_max !== "normal") hwFlags.push(`mem:${hw.pressure_max}`);
   const hasCharts = Boolean(onToggleChart && Array.isArray(timings.series) && timings.series.length >= 3);
 
   const clickProps = (key, title) =>
@@ -150,6 +155,11 @@ export function MetricsLine({
           <span class="meta-val">{spec.stPerSec} st/s</span>
         </span>
       )}
+      {hwFlags.map((flag) => (
+        <span key={flag} class="meta-item" title="Hardware condition observed during this turn">
+          <span class="meta-warn">{flag}</span>
+        </span>
+      ))}
       {hasCharts && (
         <button
           type="button"
