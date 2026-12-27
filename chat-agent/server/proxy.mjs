@@ -111,6 +111,9 @@ export function createChatProxy({ resolveUpstream, defaultModel, saveSession }) 
     let fullText = "";
     let fullReasoning = "";
     let timings = null;
+    let prevDraftN = 0;
+    const gearHist = {};
+    let gearSteps = 0;
     let finishReason = null;
     let streamError = null;
     let ttftMs = null;
@@ -150,7 +153,16 @@ export function createChatProxy({ resolveUpstream, defaultModel, saveSession }) 
               if (!res.writableEnded) res.write(`data: ${raw}\n\n`);
             }
             const t = chunk.timings || chunk.usage?.timings;
-            if (t) timings = t;
+            if (t) {
+              timings = t;
+              if (typeof t.draft_n === "number" && t.draft_n > prevDraftN) {
+                const d = t.draft_n - prevDraftN;
+                prevDraftN = t.draft_n;
+                const key = d > 7 ? "sam" : String(d);
+                gearHist[key] = (gearHist[key] || 0) + 1;
+                gearSteps += 1;
+              }
+            }
             const fr = chunk.choices?.[0]?.finish_reason;
             if (fr) finishReason = fr;
           } catch { /* ignore malformed chunk */ }
@@ -174,14 +186,21 @@ export function createChatProxy({ resolveUpstream, defaultModel, saveSession }) 
     }
 
     const elapsed = Date.now() - t0;
+    const enrichedTimings = timings
+      ? {
+          ...timings,
+          ...(gearSteps > 0 ? { gear_hist: gearHist } : {}),
+          elapsed_ms: elapsed,
+          ttft_ms: ttftMs,
+        }
+      : { elapsed_ms: elapsed, ttft_ms: ttftMs };
+
     if (session && appendMsg && (fullText || fullReasoning || !streamError)) {
       const asstMsg = {
         role: "assistant",
         content: fullText,
         timestamp: Date.now(),
-        timings: timings
-          ? { ...timings, elapsed_ms: elapsed, ttft_ms: ttftMs }
-          : { elapsed_ms: elapsed, ttft_ms: ttftMs },
+        timings: enrichedTimings,
         finishReason: abort.signal.aborted ? "aborted" : finishReason,
       };
       if (fullReasoning) asstMsg.reasoning = fullReasoning;
@@ -190,7 +209,7 @@ export function createChatProxy({ resolveUpstream, defaultModel, saveSession }) 
     }
 
     if (!res.writableEnded) {
-      res.write(`event: meta\ndata: ${JSON.stringify({ timings, elapsed_ms: elapsed, ttft_ms: ttftMs, finish_reason: finishReason })}\n\n`);
+      res.write(`event: meta\ndata: ${JSON.stringify({ timings: timings ? enrichedTimings : null, elapsed_ms: elapsed, ttft_ms: ttftMs, finish_reason: finishReason })}\n\n`);
       res.end();
     }
   };

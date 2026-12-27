@@ -223,6 +223,10 @@ export function ChatWorkspace({
     let fullText = "";
     let fullReasoning = "";
     let liveTimings = null;
+    let prevDraftN = 0;
+    let liveGear = null;
+    const gearHist = {};
+    let gearSteps = 0;
     let finalMeta = null;
     let streamErr = null;
     let aborted = false;
@@ -240,6 +244,8 @@ export function ChatWorkspace({
           tokCount,
           waitSec,
           approxTps: tokCount / genSec,
+          liveGear,
+          gearHist: gearSteps > 0 ? { ...gearHist } : null,
         },
       });
     };
@@ -251,7 +257,17 @@ export function ChatWorkspace({
       await streamSSE(url, payload, {
         signal: ctrl.signal,
         onDelta: ({ content: c, reasoning: r, timings }) => {
-          if (timings) liveTimings = timings;
+          if (timings) {
+            liveTimings = timings;
+            if (typeof timings.draft_n === "number" && timings.draft_n > prevDraftN) {
+              const d = timings.draft_n - prevDraftN;
+              prevDraftN = timings.draft_n;
+              liveGear = d;
+              const key = d > 7 ? "sam" : String(d);
+              gearHist[key] = (gearHist[key] || 0) + 1;
+              gearSteps += 1;
+            }
+          }
           if (c || r) {
             if (!firstTokAt) firstTokAt = performance.now();
             tokCount += 1;
@@ -303,7 +319,12 @@ export function ChatWorkspace({
           content: fullText,
           timestamp: Date.now(),
           timings: t
-            ? { ...t, elapsed_ms: finalMeta?.elapsed_ms ?? elapsed, ttft_ms: finalMeta?.ttft_ms }
+            ? {
+                ...t,
+                ...(gearSteps > 0 && !t.gear_hist ? { gear_hist: gearHist } : {}),
+                elapsed_ms: finalMeta?.elapsed_ms ?? elapsed,
+                ttft_ms: finalMeta?.ttft_ms,
+              }
             : { elapsed_ms: elapsed, ttft_ms: finalMeta?.ttft_ms },
           finishReason: aborted ? "aborted" : finalMeta?.finish_reason,
         };

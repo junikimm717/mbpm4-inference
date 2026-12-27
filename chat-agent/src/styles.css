@@ -227,6 +227,14 @@ html, body, #app {
 }
 .msg-meta .meta-val { color: var(--text-muted); }
 .msg-meta .meta-val.tps { color: var(--text); font-weight: 500; }
+.msg-meta .meta-gear {
+  color: var(--text-muted);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  padding: 0 5px;
+  line-height: 1.5;
+}
 
 /* ── Chat Workspace ────────────────────────────────────────────────────── */
 .app {
