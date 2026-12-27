@@ -1,6 +1,7 @@
 /**
  * Streaming OpenAI-compatible SSE proxy to local llama-server deployments.
  */
+import { createTurnTracker } from "./telemetry.mjs";
 
 function parseUpstreamError(status, rawText) {
   try {
@@ -111,9 +112,7 @@ export function createChatProxy({ resolveUpstream, defaultModel, saveSession }) 
     let fullText = "";
     let fullReasoning = "";
     let timings = null;
-    let prevDraftN = 0;
-    const gearHist = {};
-    let gearSteps = 0;
+    const tracker = createTurnTracker();
     let finishReason = null;
     let streamError = null;
     let ttftMs = null;
@@ -155,13 +154,8 @@ export function createChatProxy({ resolveUpstream, defaultModel, saveSession }) 
             const t = chunk.timings || chunk.usage?.timings;
             if (t) {
               timings = t;
-              if (typeof t.draft_n === "number" && t.draft_n > prevDraftN) {
-                const d = t.draft_n - prevDraftN;
-                prevDraftN = t.draft_n;
-                const key = d > 7 ? "sam" : String(d);
-                gearHist[key] = (gearHist[key] || 0) + 1;
-                gearSteps += 1;
-              }
+              const isThink = Boolean(delta?.reasoning_content || (fullReasoning && !fullText));
+              tracker.onTimings(t, isThink);
             }
             const fr = chunk.choices?.[0]?.finish_reason;
             if (fr) finishReason = fr;
@@ -186,10 +180,12 @@ export function createChatProxy({ resolveUpstream, defaultModel, saveSession }) 
     }
 
     const elapsed = Date.now() - t0;
+    const extra = tracker.finalize(Boolean(fullReasoning && !fullText));
     const enrichedTimings = timings
       ? {
           ...timings,
-          ...(gearSteps > 0 ? { gear_hist: gearHist } : {}),
+          ...(extra.gear_hist ? { gear_hist: extra.gear_hist } : {}),
+          ...(extra.series ? { series: extra.series } : {}),
           elapsed_ms: elapsed,
           ttft_ms: ttftMs,
         }

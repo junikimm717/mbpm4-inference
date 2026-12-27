@@ -2,6 +2,7 @@ import { useState, useRef, useEffect } from "preact/hooks";
 import { extractPlainText, extractImages } from "../../lib/format.js";
 import { MarkdownView } from "../../components/MarkdownView.jsx";
 import { MetricsLine } from "../../components/MetricsLine.jsx";
+import { TurnCharts } from "../../components/TurnCharts.jsx";
 
 export function MessageItem({
   message,
@@ -17,7 +18,12 @@ export function MessageItem({
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState("");
   const [copied, setCopied] = useState(false);
+  const [chartMetric, setChartMetric] = useState(null);
   const editRef = useRef(null);
+
+  const toggleChart = (key) => {
+    setChartMetric((cur) => (cur === key ? null : key));
+  };
 
   const plainText = extractPlainText(message.content);
   const images = extractImages(message.content);
@@ -132,7 +138,12 @@ export function MessageItem({
       {!editing && (
         <div class="msg-footer">
           {!isUser ? (
-            <MetricsLine timings={message.timings} finishReason={message.finishReason} />
+            <MetricsLine
+              timings={message.timings}
+              finishReason={message.finishReason}
+              chartMetric={chartMetric}
+              onToggleChart={toggleChart}
+            />
           ) : (
             <div class="msg-meta" />
           )}
@@ -163,6 +174,15 @@ export function MessageItem({
             )}
           </div>
         </div>
+      )}
+
+      {!editing && !isUser && chartMetric && (
+        <TurnCharts
+          timings={message.timings}
+          activeMetric={chartMetric}
+          onSelectMetric={setChartMetric}
+          onClose={() => setChartMetric(null)}
+        />
       )}
     </div>
   );

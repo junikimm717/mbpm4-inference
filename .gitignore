@@ -14,6 +14,7 @@ bench/**/*.server.log
 bench/**/*.trace
 bench/**/prof_*.log
 server.log
+chat-agent.log
 tools/asm-out/
 tools/third_party/
 tools/mtp-distill/.venv/

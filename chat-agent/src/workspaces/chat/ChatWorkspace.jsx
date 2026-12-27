@@ -1,5 +1,6 @@
 import { useState, useEffect, useRef } from "preact/hooks";
 import { api, streamSSE } from "../../lib/api.js";
+import { createTurnTracker } from "../../lib/telemetry.js";
 import { extractPlainText } from "../../lib/format.js";
 import { ErrorBanner } from "../../components/ErrorBanner.jsx";
 import { MarkdownView } from "../../components/MarkdownView.jsx";
@@ -223,10 +224,7 @@ export function ChatWorkspace({
     let fullText = "";
     let fullReasoning = "";
     let liveTimings = null;
-    let prevDraftN = 0;
-    let liveGear = null;
-    const gearHist = {};
-    let gearSteps = 0;
+    const tracker = createTurnTracker();
     let finalMeta = null;
     let streamErr = null;
     let aborted = false;
@@ -235,6 +233,7 @@ export function ChatWorkspace({
       const now = performance.now();
       const waitSec = (now - reqStart) / 1000;
       const genSec = firstTokAt ? Math.max((now - firstTokAt) / 1000, 0.001) : 0.001;
+      const snap = tracker.snapshot();
       setStreamBubble({
         text: fullText,
         reasoning: fullReasoning,
@@ -244,8 +243,8 @@ export function ChatWorkspace({
           tokCount,
           waitSec,
           approxTps: tokCount / genSec,
-          liveGear,
-          gearHist: gearSteps > 0 ? { ...gearHist } : null,
+          liveGear: snap.liveGear,
+          gearHist: snap.gearHist,
         },
       });
     };
@@ -259,14 +258,8 @@ export function ChatWorkspace({
         onDelta: ({ content: c, reasoning: r, timings }) => {
           if (timings) {
             liveTimings = timings;
-            if (typeof timings.draft_n === "number" && timings.draft_n > prevDraftN) {
-              const d = timings.draft_n - prevDraftN;
-              prevDraftN = timings.draft_n;
-              liveGear = d;
-              const key = d > 7 ? "sam" : String(d);
-              gearHist[key] = (gearHist[key] || 0) + 1;
-              gearSteps += 1;
-            }
+            const isThink = Boolean(r || (fullReasoning && !fullText));
+            tracker.onTimings(timings, isThink);
           }
           if (c || r) {
             if (!firstTokAt) firstTokAt = performance.now();
@@ -314,6 +307,7 @@ export function ChatWorkspace({
       } else {
         const elapsed = Math.round(performance.now() - reqStart);
         const t = finalMeta?.timings || liveTimings;
+        const extra = tracker.finalize(Boolean(fullReasoning && !fullText));
         const asstMsg = {
           role: "assistant",
           content: fullText,
@@ -321,7 +315,8 @@ export function ChatWorkspace({
           timings: t
             ? {
                 ...t,
-                ...(gearSteps > 0 && !t.gear_hist ? { gear_hist: gearHist } : {}),
+                ...(extra.gear_hist && !t.gear_hist ? { gear_hist: extra.gear_hist } : {}),
+                ...(extra.series && !t.series ? { series: extra.series } : {}),
                 elapsed_ms: finalMeta?.elapsed_ms ?? elapsed,
                 ttft_ms: finalMeta?.ttft_ms,
               }

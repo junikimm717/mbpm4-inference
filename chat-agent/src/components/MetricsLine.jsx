@@ -1,4 +1,5 @@
 import { fmtRate } from "../lib/format.js";
+import { GearMeter } from "./GearMeter.jsx";
 
 function formatGearHist(hist) {
   if (!hist || typeof hist !== "object") return null;
@@ -29,9 +30,17 @@ function specStats(timings, histOverride = null) {
 
 /**
  * Displays live or completed generation timings (tok/s, token count, prefill,
- * TTFT, elapsed time, speculative draft acceptance, live/avg gear, and step rate).
+ * TTFT, elapsed time, speculative draft acceptance, live/avg gear, step rate,
+ * and optional D3 chart toggles).
  */
-export function MetricsLine({ timings, live = false, liveStats = null, finishReason = null }) {
+export function MetricsLine({
+  timings,
+  live = false,
+  liveStats = null,
+  finishReason = null,
+  chartMetric = null,
+  onToggleChart = null,
+}) {
   if (live) {
     if (timings && timings.predicted_n > 0) {
       const tps = timings.predicted_per_second
@@ -41,17 +50,14 @@ export function MetricsLine({ timings, live = false, liveStats = null, finishRea
         ? fmtRate((1000 * timings.prompt_n) / timings.prompt_ms)
         : null;
       const spec = specStats(timings, liveStats?.gearHist);
-      const gearLabel = liveStats?.liveGear
-        ? (liveStats.liveGear > 7 ? "SAM" : `G${liveStats.liveGear}`)
-        : null;
 
       return (
         <div class="msg-meta">
           <span class="meta-item"><span class="meta-val tps">{tps} t/s</span></span>
           <span class="meta-item"><span class="meta-val">{timings.predicted_n} tok</span></span>
-          {gearLabel && (
-            <span class="meta-item" title={spec?.histTitle || "Current speculative draft length"}>
-              <span class="meta-gear">{gearLabel}</span>
+          {liveStats?.liveGear && (
+            <span class="meta-item">
+              <GearMeter gear={liveStats.liveGear} avgLen={spec?.avgLen} title={spec?.histTitle} />
             </span>
           )}
           {prefill && <span class="meta-item">prefill <span class="meta-val">{prefill} t/s</span></span>}
@@ -97,10 +103,24 @@ export function MetricsLine({ timings, live = false, liveStats = null, finishRea
     ? fmtRate((1000 * timings.prompt_n) / timings.prompt_ms)
     : null;
   const spec = specStats(timings);
+  const hasCharts = Boolean(onToggleChart && Array.isArray(timings.series) && timings.series.length >= 3);
+
+  const clickProps = (key, title) =>
+    hasCharts
+      ? {
+          class: `meta-item meta-clickable ${chartMetric === key ? "active" : ""}`,
+          onClick: () => onToggleChart(key),
+          title: `${title} — click for D3 chart`,
+        }
+      : { class: "meta-item", title };
 
   return (
     <div class="msg-meta">
-      {tps && <span class="meta-item"><span class="meta-val tps">{tps} t/s</span></span>}
+      {tps && (
+        <span {...clickProps("tps", "Decode throughput")}>
+          <span class="meta-val tps">{tps} t/s</span>
+        </span>
+      )}
       {timings.predicted_n > 0 && <span class="meta-item"><span class="meta-val">{timings.predicted_n} tok</span></span>}
       {typeof timings.ttft_ms === "number" && (
         <span class="meta-item">TTFT <span class="meta-val">{Math.round(timings.ttft_ms)}ms</span></span>
@@ -116,16 +136,30 @@ export function MetricsLine({ timings, live = false, liveStats = null, finishRea
         </span>
       )}
       {spec && (
-        <span class="meta-item" title={spec.histTitle || undefined}>
+        <span {...clickProps("spec", spec.histTitle || "Speculative draft acceptance")}>
           draft <span class="meta-val">{spec.accPct}%</span>
         </span>
       )}
       {spec?.avgLen && (
-        <span class="meta-item" title={spec.histTitle || "Mean draft length per verify step"}>
+        <span {...clickProps("gear", spec.histTitle || "Mean draft length per verify step")}>
           <span class="meta-gear">G{spec.avgLen}</span>
         </span>
       )}
-      {spec?.stPerSec && <span class="meta-item"><span class="meta-val">{spec.stPerSec} st/s</span></span>}
+      {spec?.stPerSec && (
+        <span {...clickProps("steps", "Verify steps per second")}>
+          <span class="meta-val">{spec.stPerSec} st/s</span>
+        </span>
+      )}
+      {hasCharts && (
+        <button
+          type="button"
+          class={`meta-chart-btn ${chartMetric ? "active" : ""}`}
+          onClick={() => onToggleChart("all")}
+          title={chartMetric ? "Hide telemetry charts" : "Show D3 telemetry charts"}
+        >
+          charts
+        </button>
+      )}
       {finishReason === "aborted" && <span class="meta-item"><span class="meta-val">stopped</span></span>}
     </div>
   );

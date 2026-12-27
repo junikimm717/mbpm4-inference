@@ -16,6 +16,11 @@
   --ok: #34d399;
   --err: #f87171;
   --warn: #f5b942;
+  --chart-tps: #60a5fa;
+  --chart-steps: #38bdf8;
+  --chart-spec: #34d399;
+  --chart-gear: #f5b942;
+  --chart-tst: #c084fc;
   --sans: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", system-ui, sans-serif;
   --mono: ui-monospace, "SF Mono", "JetBrains Mono", Menlo, monospace;
 }
@@ -235,6 +240,224 @@ html, body, #app {
   padding: 0 5px;
   line-height: 1.5;
 }
+.msg-meta .meta-clickable {
+  cursor: pointer;
+  border-radius: 5px;
+  padding: 1px 4px;
+  margin: -1px -4px;
+  transition: background 0.12s, color 0.12s;
+}
+.msg-meta .meta-clickable:hover {
+  background: var(--surface);
+  color: var(--text);
+}
+.msg-meta .meta-clickable.active {
+  background: var(--surface-hover);
+  color: var(--text);
+}
+.meta-chart-btn {
+  background: transparent;
+  border: 1px solid var(--border);
+  color: var(--text-muted);
+  font-family: var(--mono);
+  font-size: 10.5px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  cursor: pointer;
+  line-height: 1.5;
+  transition: background 0.12s, color 0.12s, border-color 0.12s;
+}
+.meta-chart-btn:hover {
+  background: var(--surface);
+  color: var(--text);
+  border-color: var(--border-strong);
+}
+.meta-chart-btn.active {
+  background: var(--surface);
+  color: var(--chart-tps);
+  border-color: rgba(96, 165, 250, 0.45);
+}
+
+/* ── Live 7-bar Speculative Gear Meter ────────────────────────────────── */
+.gear-meter {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  padding: 1px 6px 1px 5px;
+  line-height: 1.3;
+}
+.gear-bars {
+  display: inline-flex;
+  align-items: flex-end;
+  gap: 1.5px;
+  height: 11px;
+}
+.gear-bars .gb {
+  display: block;
+  width: 2px;
+  border-radius: 1px;
+  background: var(--border-strong);
+  transition: background 0.08s linear;
+}
+.gear-bars .gb.b1 { height: 2.5px; }
+.gear-bars .gb.b2 { height: 4px; }
+.gear-bars .gb.b3 { height: 5.5px; }
+.gear-bars .gb.b4 { height: 7px; }
+.gear-bars .gb.b5 { height: 8.5px; }
+.gear-bars .gb.b6 { height: 10px; }
+.gear-bars .gb.b7 { height: 11px; }
+.gear-meter.lo .gb.on { background: var(--text-muted); }
+.gear-meter.mid .gb.on { background: var(--chart-tps); }
+.gear-meter.hi .gb.on { background: var(--ok); }
+.gear-meter.lo .gear-lbl { color: var(--text-muted); }
+.gear-meter.mid .gear-lbl { color: var(--chart-tps); }
+.gear-meter.hi .gear-lbl { color: var(--ok); }
+.gear-lbl { font-weight: 600; min-width: 14px; }
+
+/* ── Expandable Per-Turn D3 Telemetry Charts ──────────────────────────── */
+.charts-panel {
+  margin-top: 8px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--sidebar);
+  padding: 10px 12px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  font-family: var(--mono);
+  font-variant-numeric: tabular-nums;
+}
+.charts-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.charts-tabs {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+.ctab, .ctab-mini, .ctab-close {
+  background: none;
+  border: 1px solid var(--border);
+  color: var(--text-muted);
+  font: inherit;
+  font-size: 11px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  cursor: pointer;
+  transition: background 0.12s, color 0.12s, border-color 0.12s;
+}
+.ctab:hover, .ctab-mini:hover, .ctab-close:hover {
+  color: var(--text);
+  background: var(--surface);
+  border-color: var(--border-strong);
+}
+.ctab.on {
+  color: var(--ctab-c, var(--chart-tps));
+  background: var(--surface);
+  border-color: color-mix(in srgb, var(--ctab-c, var(--chart-tps)) 50%, transparent);
+  font-weight: 600;
+}
+.charts-ctrls {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  margin-left: auto;
+}
+.ctab-close {
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 14px;
+  line-height: 1;
+}
+.charts-readout {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  font-size: 11px;
+  color: var(--text-muted);
+  min-height: 18px;
+  padding: 1px 2px 0;
+}
+.charts-readout b { font-weight: 600; }
+.cr-pos { color: var(--text); }
+.cr-think, .cr-write {
+  font-style: normal;
+  font-size: 10px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  margin-left: 4px;
+}
+.cr-think { background: rgba(96, 165, 250, 0.14); color: var(--chart-tps); }
+.cr-write { background: rgba(52, 211, 153, 0.14); color: var(--ok); }
+.cr-hint { color: var(--text-dim); }
+.charts-grid {
+  display: grid;
+  gap: 8px;
+}
+.charts-grid.single { grid-template-columns: 1fr; }
+.charts-grid.multi { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+@media (max-width: 640px) {
+  .charts-grid.multi { grid-template-columns: 1fr; }
+}
+.chart-card {
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 6px 6px 4px;
+  min-width: 0;
+}
+.chart-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 4px 2px;
+  font-size: 11px;
+}
+.chart-card-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  background: none;
+  border: none;
+  color: var(--text);
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
+  padding: 0;
+}
+.chart-card-title:hover { text-decoration: underline; }
+.cc-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  display: inline-block;
+}
+.chart-card-val { font-weight: 600; }
+.d3-plot-host { width: 100%; overflow: hidden; }
+.d3-svg { display: block; width: 100%; user-select: none; touch-action: pan-y; }
+.d3-axis path, .d3-axis line { stroke: var(--border); }
+.d3-axis text { fill: var(--text-dim); font-family: var(--mono); font-size: 10px; }
+.d3-grid line { stroke: var(--border); stroke-opacity: 0.6; stroke-dasharray: 2 3; }
+.d3-think-band { fill: var(--chart-tps); fill-opacity: 0.08; }
+.d3-phase-lbl { fill: var(--chart-tps); fill-opacity: 0.78; font-size: 9px; font-weight: 600; letter-spacing: 0.04em; }
+.d3-avg-line { stroke-dasharray: 4 3; stroke-width: 1; stroke-opacity: 0.65; }
+.d3-avg-lbl { font-size: 9.5px; font-weight: 500; opacity: 0.85; }
+.d3-cross { stroke: var(--text-muted); stroke-width: 1; stroke-dasharray: 2 2; pointer-events: none; }
+.d3-dot { stroke: var(--bg); stroke-width: 1.5; pointer-events: none; }
+.d3-overlay { fill: none; pointer-events: all; cursor: crosshair; }
 
 /* ── Chat Workspace ────────────────────────────────────────────────────── */
 .app {
