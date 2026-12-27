@@ -1,7 +1,12 @@
-import { useState, useEffect, useRef } from "preact/hooks";
+import { useState, useEffect, useLayoutEffect, useRef } from "preact/hooks";
 import { api, streamSSE } from "../../lib/api.js";
 import { createTurnTracker } from "../../lib/telemetry.js";
 import { extractPlainText } from "../../lib/format.js";
+import {
+  DEFAULT_REASONING_PROFILE,
+  REASONING_PROFILES,
+  normalizeReasoningProfile,
+} from "../../lib/profiles.js";
 import { ErrorBanner } from "../../components/ErrorBanner.jsx";
 import { HwStatus } from "../../components/HwStatus.jsx";
 import { MarkdownView } from "../../components/MarkdownView.jsx";
@@ -27,6 +32,7 @@ export function ChatWorkspace({
   const [titleDraft, setTitleDraft] = useState("New chat");
   const [sysOpen, setSysOpen] = useState(false);
   const [sysPrompt, setSysPrompt] = useState("");
+  const [reasoningProfile, setReasoningProfile] = useState(DEFAULT_REASONING_PROFILE);
 
   const [inputText, setInputText] = useState("");
   const [attachments, setAttachments] = useState([]);
@@ -39,30 +45,43 @@ export function ChatWorkspace({
 
   const messagesRef = useRef(null);
   const autoScrollRef = useRef(true);
+  const programmaticScrollRef = useRef(false);
+  const smoothScrollRef = useRef(false);
+  const lastScrollTopRef = useRef(0);
+  const lastTouchYRef = useRef(null);
   const abortRef = useRef(null);
 
-  // ── Scroll behavior (never hijacks upward user scroll during streaming) ──
+  // ── Scroll behavior (race-free during streaming; never hijacks upward scroll) ──
   function distanceFromBottom() {
     const el = messagesRef.current;
     if (!el) return 0;
-    return el.scrollHeight - el.scrollTop - el.clientHeight;
+    return Math.max(0, el.scrollHeight - el.scrollTop - el.clientHeight);
   }
 
   function scrollToBottom(force = false) {
     const el = messagesRef.current;
     if (!el) return;
-    if (force) autoScrollRef.current = true;
+    if (force) {
+      autoScrollRef.current = true;
+      smoothScrollRef.current = false;
+    }
     if (!autoScrollRef.current) {
       setShowScrollBtn(distanceFromBottom() >= 120);
       return;
     }
+    programmaticScrollRef.current = true;
     el.scrollTop = el.scrollHeight;
+    lastScrollTopRef.current = el.scrollTop;
     setShowScrollBtn(false);
+    // Keep guard until after any async scroll event queued by the assignment above
+    requestAnimationFrame(() => {
+      programmaticScrollRef.current = false;
+    });
   }
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (autoScrollRef.current) scrollToBottom(false);
-  }, [session?.messages?.length, streamBubble?.text, streamBubble?.reasoning]);
+  }, [session?.id, session?.messages?.length, streamBubble?.text, streamBubble?.reasoning]);
 
   // ── Session loading & lifecycle ─────────────────────────────────────────
   async function refreshSessions() {
@@ -86,20 +105,24 @@ export function ChatWorkspace({
       setSession(null);
       setTitleDraft("New chat");
       setSysPrompt("");
+      setReasoningProfile(DEFAULT_REASONING_PROFILE);
       return;
     }
 
     try {
       const loaded = await api.getSession(id);
+      const prof = normalizeReasoningProfile(loaded.reasoningProfile);
       setSession(loaded);
       setTitleDraft(loaded.title || "New chat");
       setSysPrompt(loaded.system || "");
+      setReasoningProfile(prof);
       requestAnimationFrame(() => scrollToBottom(true));
     } catch {
       setCurrentId(null);
       setSession(null);
       setTitleDraft("New chat");
       setSysPrompt("");
+      setReasoningProfile(DEFAULT_REASONING_PROFILE);
     }
   }
 
@@ -116,7 +139,7 @@ export function ChatWorkspace({
 
   async function handleNewChat() {
     try {
-      const created = await api.createSession({});
+      const created = await api.createSession({ reasoningProfile });
       await refreshSessions();
       await openSession(created.id);
     } catch (e) {
@@ -132,7 +155,13 @@ export function ChatWorkspace({
     setSysOpen(false);
     setSysPrompt("");
     setTitleDraft("Temporary chat");
-    setSession({ id: null, title: "Temporary chat", messages: [], system: "" });
+    setSession({
+      id: null,
+      title: "Temporary chat",
+      messages: [],
+      system: "",
+      reasoningProfile,
+    });
   }
 
   async function handleSaveTemp() {
@@ -145,6 +174,7 @@ export function ChatWorkspace({
         title,
         system: sysPrompt,
         messages: session.messages,
+        reasoningProfile,
       });
       await refreshSessions();
       await openSession(saved.id);
@@ -182,6 +212,20 @@ export function ChatWorkspace({
     setSession((prev) => (prev ? { ...prev, system: sysPrompt } : prev));
   }
 
+  async function handleSelectReasoningProfile(nextId) {
+    const next = normalizeReasoningProfile(nextId);
+    setReasoningProfile(next);
+    if (temporary) {
+      setSession((prev) => (prev ? { ...prev, reasoningProfile: next } : prev));
+      return;
+    }
+    if (!currentId || !session) return;
+    setSession((prev) => (prev ? { ...prev, reasoningProfile: next } : prev));
+    try {
+      await api.updateSession(currentId, { reasoningProfile: next });
+    } catch { /* non-fatal; will also persist on next message */ }
+  }
+
   // ── Streaming execution ─────────────────────────────────────────────────
   async function runStream({
     sessionId,
@@ -192,7 +236,12 @@ export function ChatWorkspace({
     editIdx = -1,
     completeOnly = false,
   }) {
-    const reqOpts = deployment ? { upstream: deployment.url, model: deployment.modelId } : {};
+    const profileSpec = REASONING_PROFILES[normalizeReasoningProfile(reasoningProfile)];
+    const reqOpts = {
+      ...(deployment ? { upstream: deployment.url, model: deployment.modelId } : {}),
+      ...profileSpec.opts,
+      reasoningProfile: profileSpec.id,
+    };
 
     let url;
     let payload;
@@ -211,7 +260,7 @@ export function ChatWorkspace({
       payload = { opts: reqOpts };
     } else {
       url = `/api/sessions/${encodeURIComponent(sessionId)}/messages`;
-      payload = { content, system, opts: reqOpts };
+      payload = { content, system, reasoningProfile: profileSpec.id, opts: reqOpts };
     }
 
     const ctrl = new AbortController();
@@ -288,8 +337,6 @@ export function ChatWorkspace({
     } finally {
       clearInterval(ticker);
       abortRef.current = null;
-      setStreaming(false);
-      setStreamBubble(null);
     }
 
     const savedScrollTop = messagesRef.current?.scrollTop ?? 0;
@@ -327,18 +374,37 @@ export function ChatWorkspace({
         if (fullReasoning) asstMsg.reasoning = fullReasoning;
         setSession((prev) => (prev ? { ...prev, messages: [...prev.messages, asstMsg] } : prev));
       }
+      setStreamBubble(null);
+      setStreaming(false);
     } else if (sessionId) {
+      let updated = null;
       try {
-        const updated = await api.getSession(sessionId);
+        updated = await api.getSession(sessionId);
+      } catch { /* ignore */ }
+      // Swap streamBubble -> persisted message in the same render tick to avoid scroll jump
+      if (updated) {
         setSession(updated);
         setTitleDraft(updated.title || "New chat");
-      } catch { /* ignore */ }
+      }
+      setStreamBubble(null);
+      setStreaming(false);
       await refreshSessions();
+    } else {
+      setStreamBubble(null);
+      setStreaming(false);
     }
 
     requestAnimationFrame(() => {
-      if (shouldStick) scrollToBottom(true);
-      else if (messagesRef.current) messagesRef.current.scrollTop = savedScrollTop;
+      if (shouldStick) {
+        scrollToBottom(true);
+      } else if (messagesRef.current) {
+        programmaticScrollRef.current = true;
+        messagesRef.current.scrollTop = savedScrollTop;
+        lastScrollTopRef.current = messagesRef.current.scrollTop;
+        requestAnimationFrame(() => {
+          programmaticScrollRef.current = false;
+        });
+      }
     });
   }
 
@@ -369,7 +435,7 @@ export function ChatWorkspace({
 
     try {
       if (!temporary && (!targetId || !baseSession)) {
-        const created = await api.createSession({ system: sysPrompt });
+        const created = await api.createSession({ system: sysPrompt, reasoningProfile });
         targetId = created.id;
         baseSession = created;
         setCurrentId(created.id);
@@ -515,6 +581,21 @@ export function ChatWorkspace({
 
           <div class="chat-header-right">
             <HwStatus streaming={streaming} />
+            <div class="mode-toggle" role="group" aria-label="Reasoning profile">
+              {Object.values(REASONING_PROFILES).map((p) => (
+                <button
+                  key={p.id}
+                  type="button"
+                  class={`mode-toggle-btn${reasoningProfile === p.id ? " active" : ""}`}
+                  title={p.title}
+                  disabled={streaming}
+                  onClick={() => handleSelectReasoningProfile(p.id)}
+                >
+                  <span>{p.label}</span>
+                  <span class="mode-toggle-detail">{p.detail}</span>
+                </button>
+              ))}
+            </div>
             {nativeWorkspace && nativeWorkspace.id !== "chat" && (
               <button
                 type="button"
@@ -554,16 +635,52 @@ export function ChatWorkspace({
           ref={messagesRef}
           class="messages"
           onScroll={() => {
+            const el = messagesRef.current;
+            if (!el) return;
+            const top = el.scrollTop;
+            const prevTop = lastScrollTopRef.current;
+            lastScrollTopRef.current = top;
             const dist = distanceFromBottom();
-            if (dist > 48) autoScrollRef.current = false;
-            else if (dist <= 20) autoScrollRef.current = true;
+
+            if (smoothScrollRef.current) {
+              if (dist <= 24) {
+                smoothScrollRef.current = false;
+                autoScrollRef.current = true;
+                setShowScrollBtn(false);
+              }
+              return;
+            }
+
+            if (programmaticScrollRef.current) {
+              setShowScrollBtn(false);
+              return;
+            }
+
+            // Only disengage auto-scroll on genuine upward scroll movement,
+            // never merely because scrollHeight grew during streaming.
+            if (top < prevTop - 2 && dist > 48) {
+              autoScrollRef.current = false;
+            } else if (dist <= 24) {
+              autoScrollRef.current = true;
+            }
             setShowScrollBtn(dist >= 120);
           }}
           onWheel={(e) => {
-            if (e.deltaY < 0) autoScrollRef.current = false;
+            if (e.deltaY < 0) {
+              smoothScrollRef.current = false;
+              autoScrollRef.current = false;
+            }
           }}
-          onTouchMove={() => {
-            if (distanceFromBottom() > 30) autoScrollRef.current = false;
+          onTouchStart={(e) => {
+            lastTouchYRef.current = e.touches?.[0]?.clientY ?? null;
+          }}
+          onTouchMove={(e) => {
+            const y = e.touches?.[0]?.clientY ?? null;
+            if (y !== null && lastTouchYRef.current !== null && y > lastTouchYRef.current + 4) {
+              smoothScrollRef.current = false;
+              autoScrollRef.current = false;
+            }
+            lastTouchYRef.current = y;
           }}
         >
           <div class="messages-inner">
@@ -619,11 +736,16 @@ export function ChatWorkspace({
             class="scroll-bottom"
             title="Scroll to bottom"
             onClick={() => {
-              autoScrollRef.current = true;
-              messagesRef.current?.scrollTo({
-                top: messagesRef.current.scrollHeight,
-                behavior: "smooth",
-              });
+              if (streaming) {
+                scrollToBottom(true);
+              } else {
+                autoScrollRef.current = true;
+                smoothScrollRef.current = true;
+                messagesRef.current?.scrollTo({
+                  top: messagesRef.current.scrollHeight,
+                  behavior: "smooth",
+                });
+              }
             }}
           >
             ↓

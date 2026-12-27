@@ -110,6 +110,51 @@ html, body, #app {
   vertical-align: middle;
 }
 
+.mode-toggle {
+  display: inline-flex;
+  align-items: center;
+  background: var(--sidebar);
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  padding: 2px;
+  gap: 2px;
+}
+.mode-toggle-btn {
+  background: transparent;
+  border: none;
+  color: var(--text-dim);
+  cursor: pointer;
+  font-family: var(--sans);
+  font-size: 11.5px;
+  padding: 3px 8px;
+  border-radius: 5px;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  white-space: nowrap;
+  transition: background 0.12s, color 0.12s;
+}
+.mode-toggle-btn:hover:not(:disabled) {
+  color: var(--text-muted);
+}
+.mode-toggle-btn.active {
+  background: var(--surface);
+  color: var(--text);
+  font-weight: 500;
+}
+.mode-toggle-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+.mode-toggle-detail {
+  font-family: var(--mono);
+  font-size: 10px;
+  color: var(--text-dim);
+}
+.mode-toggle-btn.active .mode-toggle-detail {
+  color: var(--text-muted);
+}
+
 .hw-pill {
   display: inline-flex;
   align-items: center;

@@ -134,6 +134,7 @@ const server = createServer(async (req, res) => {
         title: body.title,
         system: body.system,
         messages: body.messages,
+        reasoningProfile: body.reasoningProfile,
       });
       await sessions.save(session);
       return sendJSON(res, session, 201);
@@ -155,6 +156,9 @@ const server = createServer(async (req, res) => {
       const prevTitle = session.title;
       const prevLen = session.messages.length;
       if (body.system !== undefined) session.system = body.system;
+      if (body.reasoningProfile === "thinking" || body.reasoningProfile === "direct") {
+        session.reasoningProfile = body.reasoningProfile;
+      }
       maybeAutoTitle(session, body.content);
       session.messages.push({ role: "user", content: body.content, timestamp: Date.now() });
       await sessions.save(session);
@@ -245,6 +249,9 @@ const server = createServer(async (req, res) => {
           const body = await readJSON(req);
           if (body.title !== undefined) session.title = body.title;
           if (body.system !== undefined) session.system = body.system;
+          if (body.reasoningProfile === "thinking" || body.reasoningProfile === "direct") {
+            session.reasoningProfile = body.reasoningProfile;
+          }
           await sessions.save(session);
           return sendJSON(res, session);
         } catch {

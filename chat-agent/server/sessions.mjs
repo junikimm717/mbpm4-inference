@@ -40,6 +40,7 @@ export function createSessionStore(sessionsDir) {
       updated: Date.now(),
       messages: Array.isArray(overrides.messages) ? overrides.messages : [],
       system: overrides.system || "",
+      reasoningProfile: overrides.reasoningProfile === "direct" ? "direct" : "thinking",
     };
   }
 

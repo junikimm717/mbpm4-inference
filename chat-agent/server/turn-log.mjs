@@ -142,6 +142,8 @@ export async function logTurnRecord({
     cancel_key: opts?.cancelKey || undefined,
     n_messages: Array.isArray(messages) ? messages.length : 0,
     has_system: Array.isArray(messages) && messages[0]?.role === "system",
+    reasoning_profile: opts?.reasoningProfile || undefined,
+    enable_thinking: opts?.extra?.chat_template_kwargs?.enable_thinking,
     temperature: opts?.temperature,
     prompt_preview: previewPrompt(messages),
     ttft_ms: ttftMs ?? undefined,
