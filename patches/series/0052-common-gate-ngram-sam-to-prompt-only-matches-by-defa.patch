@@ -1,0 +1,165 @@
+From a9f8d02d02b99beeba107666a81818c3ffb95ed6 Mon Sep 17 00:00:00 2001
+From: agent <agent@local>
+Date: Sun, 27 Dec 2026 14:32:29 -0500
+Subject: [PATCH] common : gate ngram-sam to prompt-only matches by default
+
+Index only initial prompt tokens in ngram-sam when LLAMA_SPEC_SAM_PROMPT_ONLY=1
+(default) so self-generated code boilerplate cannot false-trigger 48-64 token
+MoE verify bursts, while verbatim prompt-copy/edit tasks keep full ~203 tok/s
+SAM speed at n_match=16. Short prompts (< min_match + n_min) skip automaton
+construction and lookup in O(1).
+
+Measured (bench/sam-prompt-ab, 2 reversed interleaved rounds):
+- CRUD greenfield: 0 SAM misfires (fastest ms/step 4/4: 29.4-31.9 ms vs 34.2-37.0 ms)
+- edit_g0: 202.96 tok/s (92.3% SAM acc, bit-identical baebec1f0785, +32.8 vs m48)
+- MAIN (write/think/prose): 111.19 tok/s (write_g0 bit-identical 71184d266c89)
+
+Kill switch: LLAMA_SPEC_SAM_PROMPT_ONLY=0 restores full-history SAM (0048).
+---
+ common/speculative.cpp | 95 ++++++++++++++++++++++++++++++++++++++----
+ 1 file changed, 87 insertions(+), 8 deletions(-)
+
+diff --git a/common/speculative.cpp b/common/speculative.cpp
+index a3d837b..24f33e3 100644
+--- a/common/speculative.cpp
++++ b/common/speculative.cpp
+@@ -3275,6 +3275,7 @@ struct common_speculative_impl_ngram_sam : public common_speculative_impl {
+ 
+     int32_t min_match_greedy  = 16;
+     int32_t min_match_sampled = 20;
++    bool    prompt_only       = true;
+ 
+     struct sam_automaton {
+         static constexpr uint32_t NONE = 0xFFFFFFFFu;
+@@ -3377,12 +3378,62 @@ struct common_speculative_impl_ngram_sam : public common_speculative_impl {
+             }
+             return NONE;
+         }
++        // Find longest matching suffix of `query[0..n_query-1]` occurring in `tok`
++        // with at least `min_avail` tokens following the match in `tok`.
++        uint32_t find_latest_query(
++                const llama_token * query,
++                size_t              n_query,
++                uint32_t            min_match,
++                uint32_t            min_avail,
++                uint32_t          & out_len) const {
++            out_len = 0;
++            const size_t p_sz = tok.size();
++            if (n_query < min_match || p_sz < min_match + min_avail || st.size() <= 1) {
++                return NONE;
++            }
++            const size_t win   = std::min<size_t>(n_query, 64);
++            const size_t start = n_query - win;
++            int32_t  v = 0;
++            uint32_t l = 0;
++            for (size_t i = start; i < n_query; ++i) {
++                const llama_token c = query[i];
++                while (v != 0 && st[v].next.find(c) == st[v].next.end()) {
++                    v = st[v].link;
++                    l = static_cast<uint32_t>(st[v].len);
++                }
++                auto it = st[v].next.find(c);
++                if (it != st[v].next.end()) {
++                    v = it->second;
++                    l++;
++                } else {
++                    v = 0;
++                    l = 0;
++                }
++            }
++            const uint32_t p32 = static_cast<uint32_t>(p_sz);
++            while (v > 0 && l >= min_match) {
++                uint32_t ep = st[v].endpos;
++                if (ep > 0 && ep + min_avail <= p32) {
++                    out_len = l;
++                    return ep;
++                }
++                ep = st[v].prev_endpos;
++                if (ep > 0 && ep + min_avail <= p32) {
++                    out_len = l;
++                    return ep;
++                }
++                v = st[v].link;
++                l = static_cast<uint32_t>(st[v].len);
++            }
++            return NONE;
++        }
+     };
+ 
+     struct seq_info {
+         sam_automaton sam;
+-        int32_t pl_win       = 16;
+-        size_t  n_draft_last = 0;
++        int32_t pl_win             = 16;
++        size_t  n_draft_last       = 0;
++        bool    prompt_initialized = false;
+     };
+ 
+     std::vector<seq_info> sinfos;
+@@ -3413,10 +3464,12 @@ struct common_speculative_impl_ngram_sam : public common_speculative_impl {
+                 this->n_max = parsed;
+             }
+         }
++        if (const char * v = std::getenv("LLAMA_SPEC_SAM_PROMPT_ONLY")) {
++            prompt_only = (std::atoi(v) != 0);
++        }
+ 
+-        SPC_TRC("%s", "adding speculative implementation 'ngram-sam'\n");
+-        SPC_TRC("- n_match_greedy=%d, n_match_sampled=%d, n_min=%d, n_max=%d\n",
+-                min_match_greedy, min_match_sampled, this->params.n_min, this->params.n_max);
++        SPC_INF("- ngram-sam: n_match_greedy=%d, n_match_sampled=%d, n_min=%d, n_max=%d, prompt_only=%d\n",
++                min_match_greedy, min_match_sampled, this->params.n_min, this->params.n_max, (int) prompt_only);
+ 
+         sinfos.resize(n_seq);
+     }
+@@ -3426,6 +3479,11 @@ struct common_speculative_impl_ngram_sam : public common_speculative_impl {
+         sinfo.sam.clear();
+         sinfo.pl_win = std::min(this->params.n_max, 16);
+         sinfo.n_draft_last = 0;
++        sinfo.prompt_initialized = true;
++        const size_t min_needed = static_cast<size_t>(std::min(min_match_greedy, min_match_sampled) + this->params.n_min);
++        if (prompt_only && prompt.size() < min_needed) {
++            return;
++        }
+         sinfo.sam.st.reserve(prompt.size() * 2 + 256);
+         sinfo.sam.tok.reserve(prompt.size() + 256);
+         for (const llama_token t : prompt) {
+@@ -3477,11 +3535,32 @@ struct common_speculative_impl_ngram_sam : public common_speculative_impl {
+         const auto & prompt = *dp.prompt;
+ 
+         sinfo.n_draft_last = 0;
+-        sync_history(sinfo, prompt, dp.id_last);
+-
+         const int32_t min_match = (dp.temp > 0.0f) ? min_match_sampled : min_match_greedy;
+         uint32_t match_len = 0;
+-        const uint32_t ep = sinfo.sam.find_latest(static_cast<uint32_t>(min_match), match_len);
++        uint32_t ep = sam_automaton::NONE;
++
++        if (prompt_only) {
++            if (!sinfo.prompt_initialized) {
++                begin(seq_id, prompt);
++            }
++            if (sinfo.sam.tok.size() < static_cast<size_t>(min_match + params.n_min)) {
++                return;
++            }
++            llama_token tail[64];
++            const size_t total = prompt.size() + 1;
++            const size_t win   = std::min<size_t>(total, 64);
++            const size_t from  = total - win;
++            for (size_t i = 0; i + 1 < win; ++i) {
++                tail[i] = prompt[from + i];
++            }
++            tail[win - 1] = dp.id_last;
++            ep = sinfo.sam.find_latest_query(
++                    tail, win, static_cast<uint32_t>(min_match), static_cast<uint32_t>(params.n_min), match_len);
++        } else {
++            sync_history(sinfo, prompt, dp.id_last);
++            ep = sinfo.sam.find_latest(static_cast<uint32_t>(min_match), match_len);
++        }
++
+         if (ep == sam_automaton::NONE) {
+             return;
+         }
+-- 
+2.50.1 (Apple Git-155)
+

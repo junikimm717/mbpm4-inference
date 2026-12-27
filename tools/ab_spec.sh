@@ -13,7 +13,7 @@ for r in $(seq 1 "$R"); do for spec in "$@"; do
     "$bin/llama-server" -m "$MODEL_DIR/$MODEL_MAIN" --port 8095 -c 102400 -np 1 \
     -ngl 999 -fa on -ctk f16 -ctv f16 -b 2048 -ub 1024 --lazy-mode on \
     -md "$MTP_PATH" --spec-type draft-mtp,ngram-sam --spec-draft-n-max 7 --spec-draft-p-min 0.0 \
-    --spec-draft-sampling probabilistic --spec-ngram-sam-n-match 48 --spec-ngram-sam-n-min 48 --spec-ngram-sam-n-max 64 \
+    --spec-draft-sampling probabilistic --spec-ngram-sam-n-match 16 --spec-ngram-sam-n-min 48 --spec-ngram-sam-n-max 64 \
     --cache-ram 512 --jinja --reasoning-format deepseek --temp 1.0 --top-p 0.95 --top-k 20 --min-p 0.0 \
     > "$O/$tag.server.log" 2>&1 &
   pid=$!

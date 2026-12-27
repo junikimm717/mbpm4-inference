@@ -31,7 +31,7 @@ patches/README.md (one row per shipped patch, with kill switches).
 
 ## Layout
 - `config.env`: every pin (llama.cpp commit e922afc, HF revisions, quant, context, distilled MTP heads).
-- `patches/series/NNNN-*.patch`: 51 patches applied in order by `scripts/build-llama.sh` onto a clean clone →
+- `patches/series/NNNN-*.patch`: 52 patches applied in order by `scripts/build-llama.sh` onto a clean clone →
   `vendor/llama.cpp` (shipped binaries in `vendor/llama.cpp/build/bin`).
 - New llama.cpp worktrees: create via `git -C vendor/llama.cpp worktree add ../wt-<name> -b <name> HEAD` and prune when done (`rm -rf vendor/wt-<name> && git -C vendor/llama.cpp worktree prune`).
 - `scripts/`: `serve.sh` (`PROFILE=fast|translate`), `gui.sh`, `pi.sh`, `bench_spec_fixed.py`, `bench.sh`, `build-llama.sh`, `download.sh`, `download-drafts.sh`.

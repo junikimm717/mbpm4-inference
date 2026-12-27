@@ -47,7 +47,7 @@ case "$PROFILE" in
     SPEC=(-md "$MTP_PATH" --spec-type draft-mtp,ngram-sam
           --spec-draft-n-max "${DRAFT_N_MAX:-7}" --spec-draft-p-min "${DRAFT_P_MIN:-0.0}"
           --spec-draft-sampling "${DRAFT_SAMPLING:-probabilistic}"
-          --spec-ngram-sam-n-match 48 --spec-ngram-sam-n-min 48 --spec-ngram-sam-n-max 64)
+          --spec-ngram-sam-n-match 16 --spec-ngram-sam-n-min 48 --spec-ngram-sam-n-max 64)
     MODE_ARGS=(--reasoning-format deepseek --temp 1.0 --top-p 0.95 --top-k 20 --min-p 0.0)
     ;;
   translate)
