@@ -31,7 +31,7 @@ patches/README.md (one row per shipped patch, with kill switches).
 
 ## Layout
 - `config.env`: every pin (llama.cpp commit e922afc, HF revisions, quant, context, distilled MTP heads).
-- `patches/series/NNNN-*.patch`: 50 patches applied in order by `scripts/build-llama.sh` onto a clean clone →
+- `patches/series/NNNN-*.patch`: 51 patches applied in order by `scripts/build-llama.sh` onto a clean clone →
   `vendor/llama.cpp` (shipped binaries in `vendor/llama.cpp/build/bin`).
 - New llama.cpp worktrees: create via `git -C vendor/llama.cpp worktree add ../wt-<name> -b <name> HEAD` and prune when done (`rm -rf vendor/wt-<name> && git -C vendor/llama.cpp worktree prune`).
 - `scripts/`: `serve.sh` (`PROFILE=fast|translate`), `gui.sh`, `pi.sh`, `bench_spec_fixed.py`, `bench.sh`, `build-llama.sh`, `download.sh`, `download-drafts.sh`.
@@ -56,10 +56,10 @@ patches/README.md (one row per shipped patch, with kill switches).
   time inside fused packs (the "184 µs router top-k" was really the expert gate/up kernel). Use it for
   attribution only; confirm with end-to-end timings or a knockout (make a kernel return early, time the step).
 
-## Current numbers (2026-12-24, shipped = series 0001–0050 + V2/V3-KO on-policy distilled AD-IQ2_XS MTP heads)
-Short-ctx `main_tg_tps` ≈ **107.5–108.6** (peak **108+**; `0050` Metal compute-encoder replay cache + zero-byte split-input sync fix + deferred UMA readbacks `bench/ship50-ab` **`+1.10 tok/s` / `+1.12%` 2/2** [`T=0` `think +2.0%`, `prose +2.1%`, `write +1.6%`, `edit +2.9%`, bit-identical greedy `bdb8a6d235a9`]; `0049` Hadamard-512 `Q1_0` shortlist + shared MTP `Q6_K` `output.weight` `bench/ship49-ab` `+1.10 tok/s` 2/2 [`prose@1` `89.5 → 95.2` (+6.4%, accept `67.9% → 74.7%`), `write@1` `104.3 → 109.7` (+5.1%, accept `73.8% → 76.1%`), **−587 MiB wired RAM**]; `bench/w4-ship44-ab` `105.85 → 106.40`, `T=0` `110.48 → 111.53`, `write@0` `128.1`, `edit` `196.9`; `0048` `ngram-sam` `edit@1` `186.6 → 196.0–199.4` [+5–7%], accept `81.6% → 91.3–92.4%`, ~50 KB RAM; `bench/mtp-distill-v2-ab` `100.70 stock → 102.87 v1 → 105.63 v2`, +18.7% over 0026).
-Translate (`PROFILE=translate`, `0047–0050` + V3-KO MTP head + `p_min=0.6`, `bench/ship49-ab` + `bench/ship50-ab`, 2 interleaved rounds):
-`0049` decode `93.3 → 99.5 t/s` (`+6.6%`, KO `85.7 → 92.5 t/s` [+7.9%], accept `48.9% → 65.0%` [+16.1 pp], `18/18` exact match at `hdmd=512`), plus `0050` **`+1.50 t/s` (`+1.59%`, 2/2)** and **`−10.9 ms` median total** (`494.9 → 484.0 ms`, EN/KO/ES all faster 2/2);
+## Current numbers (2026-12-25, shipped = series 0001–0051 + V2/V3-KO on-policy distilled AD-IQ2_XS MTP heads)
+Short-ctx `main_tg_tps` ≈ **111.9** (`0051` Cascade Receding-Horizon MPC / Dinkelbach adaptive MTP drafting `LLAMA_MTP_ADAPT=4, KAPPA=1.00, Q_BIAS=0, Q_SLOPE=1, n_max=7, p_min=0.0` + `FAST_N1`/`SYNC_CACHE`/`PREFIX_CACHE`/`PRE_TOPK`/`MIRROR_SAMPLER`/`TOOLS_GRAMMAR_AUTO=0` ported from `frame16-inference`: sandwiched 3-seed + 16K showdown `bench/adapt4-showdown` **`110.07 (ADAPT=2) → 111.91 (ADAPT=4)`** [`+1.84` over `ADAPT=2`, **~`+5.1` over `0050`**], `T=0` main **`117.25 → 118.07`** [`prose@0` 112.7, `write@0` 135.1], 3-seed `T=1` main **`102.89 → 105.76`** [`+2.87`: `think@1` 97.0, `prose@1` 98.1, `write@1` 122.2], 3-seed mixed `think↔code` **`90.89 → 92.70`** [`+1.81`], 16K deep-ctx `T=1` **`95.40 → 97.25`** [`+1.85`], `edit@0` **`201.6`**; 2-round `0050` vs `0051` A/B `bench/ship51-ab-fast` **`106.80 → 109.85`** [`ADAPT=2`], `pi` `tools_auto` **`94.45 → 96.65`**, bit-identical greedy `e4feac789d87`; `0050` Metal compute-encoder replay cache + zero-byte split-input sync fix + deferred UMA readbacks `bench/ship50-ab` **`+1.10 tok/s` / `+1.12%` 2/2**; `0049` Hadamard-512 `Q1_0` shortlist + shared MTP `Q6_K` `output.weight` `bench/ship49-ab` `+1.10 tok/s` 2/2, **−587 MiB wired RAM**; `0048` `ngram-sam` `edit@1` `186.6 → 196.0–199.4` [+5–7%], ~50 KB RAM).
+Translate (`PROFILE=translate`, `0047–0051` + V3-KO MTP head + `n_max=4, p_min=0.6`, `bench/ship51-ab-trans` 2 reversed-order interleaved rounds):
+**`104.05 t/s`**, med total **`453.4 ms`** (`454.6 → 453.4 ms`, 2/2, `18/18` identical outputs; EN `123.0`, KO `96.9`, ES `99.7`);
 `MTP_TRANSLATE_FILE` (`...-v3-ko.gguf`, HF `junikimm717/Qwen4-35B-A3B-Uncensored-AD-IQ2_XS-MTP-GGUF`) is default for `PROFILE=translate`.
 Deep-ctx 4.5K–9K (`bench/pi-ship46-ab`, 2 interleaved rounds, 0045+0046): **`96.04 → 102.65 tok/s`** (+6.61 / +6.9%;
 `4.5K T0` `105.05 → 106.80` bit-identical `594f25c0235b`, `4.5K T1` `93.60 → 96.50`, `9.0K T0` `89.45 → 104.65` via Metal `KV_ROWS`).

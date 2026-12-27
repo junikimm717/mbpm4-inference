@@ -1,0 +1,1403 @@
+From 6abac9b806c3bab9968a3ab2c665e98562ed2997 Mon Sep 17 00:00:00 2001
+From: Juni Kim <junikimm717@gmail.com>
+Date: Fri, 25 Dec 2026 23:03:44 -0500
+Subject: [PATCH] speculative/server: adaptive MTP draft length (modes 1-4),
+ fast n=1 loop, sync/prefix cache, pre-topk, tools grammar toggle
+
+Ported from frame16-inference and calibrated for M4 Pro Qwen4-35B-A3B AD-IQ2_XS + V2/V3-KO distilled MTP heads:
+- common/speculative.{h,cpp}:
+  - LLAMA_MTP_ADAPT=1..4 adaptive draft length (default 0=off; mode 4 Cascade Receding-Horizon MPC / Dinkelbach with M4 Pro B=1..8 verify+draft latency priors, online Huber-clipped plant ID, rolling shadow price lambda, optional MRAC, full per-request begin() plant reset with ctx_k scaling; mode 2 causal cumulative survival prod(p_i)>=conf with LLAMA_MTP_ADAPT_CONF/_Q_BIAS/_Q_SLOPE)
+  - LLAMA_MTP_MERGE=1 optional deferred catch-up merge (default 0=off; 0027 LLAMA_MTP_KV_ONLY is faster on Metal)
+  - LLAMA_SPEC_MIRROR_SAMPLER (default 1, 0=off): mirror target penalties into draft sampler and widen backend draft top_k 10->64
+- common/sampling.cpp: LLAMA_BACKEND_PRE_TOPK (default 1, 0=off) exact GPU pre-filter top_k(top_k + penalty_last_n) before penalties
+- common/parsers/qwen3-coder.cpp: LLAMA_TOOLS_GRAMMAR_AUTO (default 1, 0=off) skip per-token CPU GBNF scanning when tool_choice=auto, plus reopened <think> block parsing
+- src/llama-context.{h,cpp}: LLAMA_CTX_SYNC_CACHE (default 1, 0=off) skip redundant ggml_backend_sched_synchronize when already synced with 0 queued tokens
+- tools/server/server-{queue,common,context}.{h,cpp} + common/chat.h: LLAMA_SERVER_FAST_N1 (default 1, 0=off) fast n=1 queue yield, LLAMA_SERVER_PREFIX_CACHE (default 1, 0=off) Jinja+token prefix cache, LLAMA_HTTP_POLLING_MS (default 5)
+
+Measured (bench/adapt4-showdown sandwiched 3-seed + 16K deep-ctx showdown, bench/ship51-ab-fast, bench/ship51-ab-trans):
+- PROFILE=fast ADAPT=4 (KAPPA=1.00, Q_BIAS=0.0, Q_SLOPE=1.0, n_max=7, p_min=0.0, TOOLS_GRAMMAR_AUTO=0):
+  beats ADAPT=2 across every category (overall main 110.07 -> 111.91 [+1.84, ~+5.1 over 0050], T=0 main 117.25 -> 118.07,
+  3-seed T=1 main 102.89 -> 105.76 [+2.87: think@1 97.0, prose@1 98.1, write@1 122.2], 3-seed mixed think<->code 90.89 -> 92.70 [+1.81],
+  16K deep-ctx T=1 95.40 -> 97.25 [+1.85], edit@0 201.6; bit-identical greedy e4feac789d87).
+- PROFILE=translate (ADAPT=0, n_max=4, p_min=0.6): med_total_ms 454.6 -> 453.4 (2/2), 18/18 identical outputs.
+---
+ common/chat.h                   |   6 +
+ common/parsers/qwen3-coder.cpp  |  29 +-
+ common/sampling.cpp             |  34 +++
+ common/speculative.cpp          | 522 ++++++++++++++++++++++++++++++--
+ common/speculative.h            |  19 +-
+ src/llama-context.cpp           |  12 +
+ src/llama-context.h             |   1 +
+ tools/server/server-common.cpp  |  65 +++-
+ tools/server/server-context.cpp | 129 ++++++--
+ tools/server/server-queue.cpp   |  33 +-
+ tools/server/server-queue.h     |  19 +-
+ 11 files changed, 815 insertions(+), 54 deletions(-)
+
+diff --git a/common/chat.h b/common/chat.h
+index e4e4aaf..fb73a00 100644
+--- a/common/chat.h
++++ b/common/chat.h
+@@ -447,6 +447,12 @@ class common_chat_session {
+                         const common_chat_session_params &   params = {});
+ 
+     const common_chat_prompt & prompt() const { return prompt_parts; }
++    void replace_prompt_parts(std::string before, std::string user_text, std::string after) {
++        prompt_parts.parts.clear();
++        prompt_parts.parts.push_back({ std::move(before), 0 });
++        prompt_parts.parts.push_back({ std::move(user_text), COMMON_CHAT_MARK_INPUT });
++        prompt_parts.parts.push_back({ std::move(after), 0 });
++    }
+     common_chat_format       format()   const { return parser_params.format; }
+     const common_chat_msg &  msg()      const { return result; }
+     const common_peg_arena & parser()   const { return parser_params.parser; }
+diff --git a/common/parsers/qwen3-coder.cpp b/common/parsers/qwen3-coder.cpp
+index 500922f..0ae1f0d 100644
+--- a/common/parsers/qwen3-coder.cpp
++++ b/common/parsers/qwen3-coder.cpp
+@@ -1,5 +1,8 @@
+ #include "parsers.h"
+ 
++#include <cstdlib>
++#include <optional>
++
+ common_chat_params common_chat_params_init_qwen3_coder(const common_chat_template &          tmpl,
+                                                               const autoparser::generation_params & inputs) {
+     common_chat_params data;
+@@ -59,7 +62,12 @@ common_chat_params common_chat_params_init_qwen3_coder(const common_chat_templat
+     auto has_tools           = inputs.tools.is_array() && !inputs.tools.empty();
+     auto has_response_format = inputs.json_schema.is_object() && !inputs.json_schema.empty();
+     auto extract_reasoning   = inputs.reasoning_format != COMMON_REASONING_FORMAT_NONE;
+-    auto include_grammar     = has_response_format || (has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE);
++    static const bool tools_grammar_auto = [] {
++        const char * e = getenv("LLAMA_TOOLS_GRAMMAR_AUTO");
++        return e == nullptr || atoi(e) != 0;
++    }();
++    auto include_grammar     = has_response_format || (has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE &&
++                                                       (tools_grammar_auto || inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_AUTO));
+ 
+     if (inputs.has_continuation()) {
+         const auto & msg = inputs.continue_msg;
+@@ -94,6 +102,21 @@ common_chat_params common_chat_params_init_qwen3_coder(const common_chat_templat
+             reasoning = reasoning_extracted;
+         }
+ 
++        // The model sometimes opens another think block after some answer text. Without this
++        // its reasoning, tags included, would end up in the content. Text around the blocks
++        // stays content, whitespace included, so the answer reads the same.
++        auto think_open  = p.token("<think>");
++        auto more_think  = think_open + p.space() + p.reasoning(think_body) + think_close;
++        bool reopen      = supports_reasoning && extract_reasoning;
++        // content until stop (or the end of the input without a stop), with think blocks in between
++        auto content_to  = [&](const std::optional<common_peg_parser> & stop) {
++            if (!reopen) {
++                return stop ? p.content(p.until(*stop)) : p.content(p.rest());
++            }
++            auto segment = p.content(stop ? p.until(*stop | think_open) : p.until(think_open));
++            return segment + p.zero_or_more(more_think + segment);
++        };
++
+         // Response format parser
+         if (has_response_format) {
+             // The answer must be bare JSON, so the think block is consumed even when it is not extracted
+@@ -193,11 +216,11 @@ common_chat_params common_chat_params_init_qwen3_coder(const common_chat_templat
+             // stop the content before them
+             auto content_end = (p.literal("\n\n") + starts) | (p.literal("\n") + starts) | starts;
+ 
+-            return generation_prompt + (reasoning << p.content(p.until(content_end)) << p.repeat(tool_calls, min_calls, 1));
++            return generation_prompt + (reasoning << content_to(content_end) << p.repeat(tool_calls, min_calls, 1));
+         }
+ 
+         // Content only parser
+-        return generation_prompt + (reasoning << p.content(p.rest()));
++        return generation_prompt + (reasoning << content_to(std::nullopt));
+     });
+ 
+     if (include_grammar) {
+diff --git a/common/sampling.cpp b/common/sampling.cpp
+index 9cdcb99..f4d1765 100644
+--- a/common/sampling.cpp
++++ b/common/sampling.cpp
+@@ -399,6 +399,36 @@ struct common_sampler * common_sampler_init(
+ 
+         bool use_adaptive_p = false; // see below
+ 
++        // LLAMA_BACKEND_PRE_TOPK (default 1): when penalties precede top_k and disable GPU backend
++        // sampling on multi-output (speculative) batches, insert a mathematically exact GPU pre-filter
++        // top_k(top_k + penalty_last_n) before penalties. Because non-negative penalties can lower at
++        // most penalty_last_n tokens, no token ranked beyond top_k + penalty_last_n can enter top_k.
++        static const bool pre_topk_env = [] {
++            const char * e = getenv("LLAMA_BACKEND_PRE_TOPK");
++            return e == nullptr || atoi(e) != 0;
++        }();
++        bool need_pre_topk = false;
++        int32_t pre_topk_k = 0;
++        if (pre_topk_env && params.backend_sampling && params.top_k > 0 &&
++            params.penalty_last_n > 0 && params.penalty_last_n <= 256 &&
++            params.penalty_repeat >= 1.0f && params.penalty_freq >= 0.0f && params.penalty_present >= 0.0f &&
++            (params.penalty_repeat > 1.0f || params.penalty_freq > 0.0f || params.penalty_present > 0.0f) &&
++            params.dry_multiplier == 0.0f && params.top_n_sigma < 0.0f && params.typ_p >= 1.0f &&
++            params.grammar.empty() && params.n_probs == 0) {
++            bool saw_penalties = false;
++            for (const auto & cnstr : params.samplers) {
++                if (cnstr == COMMON_SAMPLER_TYPE_PENALTIES) {
++                    saw_penalties = true;
++                } else if (cnstr == COMMON_SAMPLER_TYPE_TOP_K) {
++                    if (saw_penalties) {
++                        need_pre_topk = true;
++                        pre_topk_k = std::min<int32_t>(params.top_k + params.penalty_last_n, llama_vocab_n_tokens(vocab));
++                    }
++                    break;
++                }
++            }
++        }
++
+         for (const auto & cnstr : params.samplers) {
+             switch (cnstr) {
+                 case COMMON_SAMPLER_TYPE_DRY:
+@@ -436,6 +466,10 @@ struct common_sampler * common_sampler_init(
+                     samplers.push_back(llama_sampler_init_infill(vocab));
+                     break;
+                 case COMMON_SAMPLER_TYPE_PENALTIES:
++                    if (need_pre_topk) {
++                        samplers.push_back(llama_sampler_init_top_k(pre_topk_k));
++                        need_pre_topk = false;
++                    }
+                     samplers.push_back(llama_sampler_init_penalties(llama_vocab_n_tokens(vocab), params.penalty_last_n, params.penalty_repeat, params.penalty_freq, params.penalty_present));
+                     break;
+                 case COMMON_SAMPLER_TYPE_ADAPTIVE_P:
+diff --git a/common/speculative.cpp b/common/speculative.cpp
+index bd472f1..a3d837b 100644
+--- a/common/speculative.cpp
++++ b/common/speculative.cpp
+@@ -33,15 +33,55 @@
+ #define SPEC_VOCAB_MAX_SIZE_DIFFERENCE  128
+ #define SPEC_VOCAB_CHECK_START_TOKEN_ID 5
+ 
+-// Rebuild seq_id's draft sampler at the target's temperature: rejection weighs q against p, so
+-// both have to sample alike. Only temp and seed carry over; the draft keeps its own top_k.
++// Rebuild seq_id's draft sampler to mirror the target's core distribution (penalties, temp, seed):
++// probabilistic rejection weighs p/q, so keeping q aligned with p maximizes acceptance.
++static bool spec_mirror_sampler_enabled() {
++    static const bool enabled = [] {
++        const char * e = getenv("LLAMA_SPEC_MIRROR_SAMPLER");
++        return e == nullptr || *e == '\0' || atoi(e) != 0;
++    }();
++    return enabled;
++}
++
++static void spec_sync_penalties(common_sampler * smpl, const common_speculative_draft_params & dp) {
++    if (!smpl || !spec_mirror_sampler_enabled() || dp.penalty_last_n == 0 ||
++        (dp.penalty_repeat == 1.0f && dp.penalty_freq == 0.0f && dp.penalty_present == 0.0f)) {
++        return;
++    }
++    llama_sampler * chain = common_sampler_get(smpl);
++    if (!chain) {
++        return;
++    }
++    const int n = llama_sampler_chain_n(chain);
++    for (int i = 0; i < n; ++i) {
++        llama_sampler * s = llama_sampler_chain_get(chain, i);
++        if (s && std::strcmp(llama_sampler_name(s), "penalties") == 0) {
++            llama_sampler_reset(s);
++            if (dp.prompt && !dp.prompt->empty()) {
++                const size_t total = dp.prompt->size();
++                size_t start = 0;
++                if (dp.penalty_last_n > 0) {
++                    const size_t keep = (size_t) std::max(0, dp.penalty_last_n - 1);
++                    start = total > keep ? total - keep : 0;
++                }
++                for (size_t j = start; j < total; ++j) {
++                    llama_sampler_accept(s, (*dp.prompt)[j]);
++                }
++            }
++            if (dp.id_last != LLAMA_TOKEN_NULL) {
++                llama_sampler_accept(s, dp.id_last);
++            }
++            break;
++        }
++    }
++}
++
+ static void spec_retune(
+         std::vector<common_sampler_ptr> & smpls,
+         std::vector<common_params_sampling> & cfg,
+         const llama_model * model,
+         llama_seq_id seq_id,
+-        float temp,
+-        uint32_t seed) {
++        const common_speculative_draft_params & dp) {
+     if (cfg.size() != smpls.size()) {
+         const size_t n_old = cfg.size();
+         cfg.resize(smpls.size());
+@@ -53,21 +93,42 @@ static void spec_retune(
+     }
+ 
+     auto & cur = cfg[seq_id];
+-
+-    if (cur.temp == temp && cur.seed == seed) {
++    const bool mirror = spec_mirror_sampler_enabled();
++    const bool pen_active = mirror && dp.penalty_last_n != 0 &&
++        (dp.penalty_repeat != 1.0f || dp.penalty_freq != 0.0f || dp.penalty_present != 0.0f);
++    const int32_t eff_pen_n   = pen_active ? dp.penalty_last_n : 0;
++    const float   eff_pen_rep = pen_active ? dp.penalty_repeat : 1.0f;
++    const float   eff_pen_frq = pen_active ? dp.penalty_freq : 0.0f;
++    const float   eff_pen_prs = pen_active ? dp.penalty_present : 0.0f;
++
++    if (cur.temp == dp.temp && cur.seed == dp.seed &&
++        cur.penalty_last_n == eff_pen_n && cur.penalty_repeat == eff_pen_rep &&
++        cur.penalty_freq == eff_pen_frq && cur.penalty_present == eff_pen_prs) {
+         return;
+     }
+ 
+-    cur.temp = temp;
+-    cur.seed = seed;
++    cur.temp            = dp.temp;
++    cur.seed            = dp.seed;
++    cur.penalty_last_n  = eff_pen_n;
++    cur.penalty_repeat  = eff_pen_rep;
++    cur.penalty_freq    = eff_pen_frq;
++    cur.penalty_present = eff_pen_prs;
+ 
+     common_params_sampling sparams;
+-    sparams.no_perf  = false;
+-    sparams.top_k    = 10;
+-    sparams.temp     = cur.temp;
++    sparams.no_perf         = false;
++    sparams.top_k           = 10;
++    sparams.temp            = cur.temp;
++    sparams.penalty_last_n  = cur.penalty_last_n;
++    sparams.penalty_repeat  = cur.penalty_repeat;
++    sparams.penalty_freq    = cur.penalty_freq;
++    sparams.penalty_present = cur.penalty_present;
+     // must be explicit, the default reseeds at random; mixed so it differs from the target's
+     sparams.seed     = cur.seed == LLAMA_DEFAULT_SEED ? cur.seed : cur.seed ^ 0x85ebca6bu;
+-    sparams.samplers = { COMMON_SAMPLER_TYPE_TOP_K, COMMON_SAMPLER_TYPE_TEMPERATURE };
++    if (pen_active) {
++        sparams.samplers = { COMMON_SAMPLER_TYPE_PENALTIES, COMMON_SAMPLER_TYPE_TOP_K, COMMON_SAMPLER_TYPE_TEMPERATURE };
++    } else {
++        sparams.samplers = { COMMON_SAMPLER_TYPE_TOP_K, COMMON_SAMPLER_TYPE_TEMPERATURE };
++    }
+ 
+     smpls[seq_id].reset(common_sampler_init(model, sparams));
+ }
+@@ -216,6 +277,12 @@ struct common_speculative_impl {
+ 
+     virtual void accept(llama_seq_id seq_id, uint16_t n_accepted, bool is_other) = 0;
+ 
++    // finish work that was put off until the next draft; the target decode that follows overwrites what it reads
++    virtual void flush() {}
++
++    // tokens of the last draft() that stay in the draft context (the caller removes the rest)
++    virtual int32_t n_keep() const { return 0; }
++
+     // (optional) serialize/restore per-seq internal state (e.g. eagle3's deferred boundary).
+     virtual bool get_state(llama_seq_id /*seq_id*/, std::vector<uint8_t> & /*data*/) const { return false; }
+     virtual void set_state(llama_seq_id /*seq_id*/, const std::vector<uint8_t> & /*data*/) {}
+@@ -378,7 +445,8 @@ struct common_speculative_impl_draft_simple : public common_speculative_impl {
+ 
+             // result_q is only set when the caller wants rejection, so it also gates the retune
+             if (dp.result_q) {
+-                spec_retune(smpls, smpls_cfg, llama_get_model(ctx_dft), seq_id, dp.temp, dp.seed);
++                spec_retune(smpls, smpls_cfg, llama_get_model(ctx_dft), seq_id, dp);
++                spec_sync_penalties(smpls[seq_id].get(), dp);
+             }
+ 
+             // a reset reseeds the chain, which breaks probabilistic drafting
+@@ -2030,6 +2098,49 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+     int32_t n_batch_tgt = 0;
+     std::vector<int32_t> verify_row0; // [n_seq] device row of the first verify row, see verify_h_rows
+ 
++    // LLAMA_MTP_MERGE=1: defer process() catch-up for verified rounds and fold accepted d_1..d_acc into draft step 0
++    static constexpr int32_t MERGE_MAX_DRAFT = 8;
++    bool        merge       = false;
++    bool        lazy        = false;
++    int32_t     lazy_acc    = -1;
++    int32_t     lazy_n      = 0;
++    llama_token lazy_toks[MERGE_MAX_DRAFT] = {};
++    llama_pos   lazy_pos    = -1;
++    llama_token drafted_tok = LLAMA_TOKEN_NULL;
++    llama_pos   drafted_pos = -1;
++
++    // LLAMA_MTP_ADAPT:
++    //   1: legacy EMA gear-shifting on n_accepted/k (base -> n_max)
++    //   2: causal cumulative draft-confidence stopping: stops once prod_j p_cal(q_j) < adapt_conf_thr
++    //   3: unbiased Geometric-MLE p_hat + online step-latency gear-shifter (base -> n_max)
++    //   4: Cascade Control (Receding-Horizon MPC / Dinkelbach optimal stopping + optional MRAC + online t_base/dt[k] plant model)
++    int                  adapt_mode     = 0;
++    int32_t              adapt_base     = 1;
++    float                adapt_hi       = 0.78f;
++    float                adapt_lo       = 0.62f;
++    float                adapt_conf_thr = 0.66f;
++    float                adapt_q_bias   = 0.22f;
++    float                adapt_q_slope  = 0.77f;
++    float                adapt_hyst     = 0.025f;
++    float                adapt_kappa    = 1.00f;
++    float                adapt_mrac_lr  = 0.00f;
++    bool                 adapt_mpc      = true;
++    bool                 adapt_online_t = true;
++    std::vector<float>   adapt_ema;
++    std::vector<float>   adapt_acc_ema;
++    std::vector<float>   adapt_tri_ema;
++    std::vector<int32_t> adapt_gear;
++    std::vector<int32_t> adapt_last_n;
++    std::vector<int32_t> adapt_cooldown;
++    std::vector<int64_t> adapt_last_us;
++    std::vector<std::array<float, 9>> adapt_t_ms;
++    std::vector<float>   adapt_gamma;
++    std::vector<float>   adapt_tok_ema;
++    std::vector<float>   adapt_ms_ema;
++    std::vector<float>   adapt_t_base;
++    std::vector<std::array<float, 9>> adapt_dt_ms;
++    std::vector<std::array<float, 9>> adapt_last_p;
++
+     common_speculative_impl_draft_mtp(const common_params_speculative & params, uint32_t n_seq)
+         : common_speculative_impl(COMMON_SPECULATIVE_TYPE_DRAFT_MTP, n_seq, params.draft.n_max)
+         , params(params.draft)
+@@ -2069,7 +2180,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+         if (this->params.backend_sampling) {
+             for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+                 llama_sampler * chain = llama_sampler_chain_init(llama_sampler_chain_default_params());
+-                llama_sampler_chain_add(chain, llama_sampler_init_top_k(10));
++                llama_sampler_chain_add(chain, llama_sampler_init_top_k(64));
+ 
+                 if (!llama_set_sampler(ctx_dft, seq_id, chain)) {
+                     SPC_WRN("backend offload failed for seq_id=%d; using CPU sampler\n", (int) seq_id);
+@@ -2117,6 +2228,97 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+             }
+         }
+         SPC_TRC("- target h rows on the device: %s\n", dev_rows ? "yes" : "no");
++
++        const char * env_merge = getenv("LLAMA_MTP_MERGE");
++        merge = env_merge && atoi(env_merge) != 0 && dev_rows && n_seq == 1 && this->params.n_max >= 1 && this->params.n_max <= MERGE_MAX_DRAFT;
++        if (env_merge) {
++            SPC_INF("- merged draft catch-up per round: %s (n_max=%d)\n", merge ? "yes" : "no", this->params.n_max);
++        }
++
++        const char * env_adapt = getenv("LLAMA_MTP_ADAPT");
++        const int req_adapt = (env_adapt && *env_adapt) ? atoi(env_adapt) : 0;
++        if (req_adapt > 0 && this->params.n_max >= 2) {
++            if (req_adapt == 1 && this->params.n_max < 3) {
++                adapt_mode = 0;
++            } else {
++                adapt_mode = req_adapt;
++                adapt_base = (adapt_mode == 1) ? 2 : 1;
++                if (const char * eb = getenv("LLAMA_MTP_ADAPT_BASE"); eb && atoi(eb) >= 1) {
++                    adapt_base = std::min(atoi(eb), this->params.n_max);
++                }
++                if (const char * eh = getenv("LLAMA_MTP_ADAPT_HI"); eh && *eh) {
++                    adapt_hi = (float) atof(eh);
++                }
++                if (const char * el = getenv("LLAMA_MTP_ADAPT_LO"); el && *el) {
++                    adapt_lo = (float) atof(el);
++                }
++                if (const char * ec = getenv("LLAMA_MTP_ADAPT_CONF"); ec && *ec) {
++                    adapt_conf_thr = (float) atof(ec);
++                }
++                if (const char * eb = getenv("LLAMA_MTP_ADAPT_Q_BIAS"); eb && *eb) {
++                    adapt_q_bias = (float) atof(eb);
++                }
++                if (const char * es = getenv("LLAMA_MTP_ADAPT_Q_SLOPE"); es && *es) {
++                    adapt_q_slope = (float) atof(es);
++                }
++                if (const char * ehy = getenv("LLAMA_MTP_ADAPT_HYST"); ehy && *ehy) {
++                    adapt_hyst = (float) atof(ehy);
++                }
++                if (const char * ek = getenv("LLAMA_MTP_ADAPT_KAPPA"); ek && *ek) {
++                    adapt_kappa = (float) atof(ek);
++                }
++                if (const char * em = getenv("LLAMA_MTP_ADAPT_MRAC"); em && *em) {
++                    adapt_mrac_lr = (float) atof(em);
++                }
++                if (const char * empc = getenv("LLAMA_MTP_ADAPT_MPC"); empc && *empc) {
++                    adapt_mpc = atoi(empc) != 0;
++                }
++                if (const char * eot = getenv("LLAMA_MTP_ADAPT_ONLINE_T"); eot && *eot) {
++                    adapt_online_t = atoi(eot) != 0;
++                }
++                adapt_ema.assign(n_seq, 0.65f);
++                adapt_acc_ema.assign(n_seq, 3.0f);
++                adapt_tri_ema.assign(n_seq, 4.0f);
++                adapt_gear.assign(n_seq, std::min(adapt_mode == 1 ? adapt_base : 3, this->params.n_max));
++                adapt_last_n.assign(n_seq, 0);
++                adapt_cooldown.assign(n_seq, 0);
++                adapt_last_us.assign(n_seq, 0);
++                // M4 Pro Qwen4-35B-A3B AD-IQ2_XS verify + MTP draft priors (refined online by Huber-clipped plant ID)
++                adapt_t_ms.assign(n_seq, {14.5f, 19.6f, 23.9f, 27.9f, 31.7f, 36.4f, 41.4f, 45.6f, 50.1f});
++                adapt_gamma.assign(n_seq, 1.0f);
++                adapt_tok_ema.assign(n_seq, 3.2f);
++                adapt_ms_ema.assign(n_seq, 30.0f);
++                adapt_t_base.assign(n_seq, 14.5f);
++                adapt_dt_ms.assign(n_seq, {0.0f, 5.1f, 4.3f, 4.0f, 3.8f, 4.7f, 5.0f, 4.2f, 4.5f});
++                adapt_last_p.assign(n_seq, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f});
++                SPC_INF("- adaptive MTP draft length: mode=%d base=%d n_max=%d conf=%.2f kappa=%.2f mpc=%d online_t=%d mrac=%.3f\n",
++                        adapt_mode, adapt_base, this->params.n_max, adapt_conf_thr, adapt_kappa,
++                        (int) adapt_mpc, (int) adapt_online_t, adapt_mrac_lr);
++            }
++        }
++    }
++
++    int32_t n_keep() const override {
++        return merge && drafted_pos >= 0 ? 1 : 0;
++    }
++
++    void flush() override {
++        if (!lazy) {
++            return;
++        }
++        lazy = false;
++        if (lazy_acc > 0 && llama_memory_seq_pos_max(llama_get_memory(params.ctx_dft), 0) == lazy_pos - 1) {
++            batch.clear();
++            for (int32_t j = 0; j < lazy_acc; ++j) {
++                const int32_t idx = batch.add(lazy_toks[j], lazy_pos + j, 0, false);
++                batch.set_embd_state_row(idx, j);
++            }
++            if (llama_process(params.ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get()) != 0) {
++                SPC_WRN("%s", "failed to add the accepted draft tokens to the draft context\n");
++            }
++        }
++        const int32_t row = lazy_acc > 0 ? lazy_acc : 0;
++        llama_get_embeddings_nextn_rows(params.ctx_tgt, row, 1, pending_h[0].data());
+     }
+ 
+     ~common_speculative_impl_draft_mtp() override {
+@@ -2140,6 +2342,23 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+     void begin(llama_seq_id seq_id, const llama_tokens & prompt) override {
+         // reset here rather than per round, or two identical requests differ
+         common_sampler_reset(smpls[seq_id].get());
++        if (adapt_mode > 0 && seq_id >= 0 && seq_id < (llama_seq_id) n_seq) {
++            adapt_ema[seq_id]      = 0.55f;
++            adapt_acc_ema[seq_id]  = 3.0f;
++            adapt_tri_ema[seq_id]  = 4.0f;
++            adapt_gear[seq_id]     = std::min(adapt_mode == 1 ? adapt_base : 3, params.n_max);
++            adapt_last_n[seq_id]   = 0;
++            adapt_cooldown[seq_id] = 0;
++            adapt_last_us[seq_id]  = 0;
++            const float ctx_k      = (float) prompt.size() * (1.0f / 1024.0f);
++            const float t0         = 14.5f + std::min(4.0f, 0.05f * ctx_k);
++            adapt_t_ms[seq_id]     = {t0, t0 + 5.1f, t0 + 9.4f, t0 + 13.4f, t0 + 17.2f, t0 + 21.9f, t0 + 26.9f, t0 + 31.1f, t0 + 35.6f};
++            adapt_gamma[seq_id]    = 1.0f;
++            adapt_t_base[seq_id]   = t0;
++            adapt_tok_ema[seq_id]  = 3.2f;
++            adapt_ms_ema[seq_id]   = t0 + 15.5f;
++            adapt_dt_ms[seq_id]    = {0.0f, 5.1f, 4.3f, 4.0f, 3.8f, 4.7f, 5.0f, 4.2f, 4.5f};
++        }
+ 
+         const int32_t N = (int32_t) prompt.size();
+         if (N <= 0) {
+@@ -2187,6 +2406,33 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+         auto * ctx_tgt = this->params.ctx_tgt;
+         auto * ctx_dft = this->params.ctx_dft;
+ 
++        if (merge) {
++            if (lazy) {
++                // Another speculative impl (e.g. ngram-sam) handled the previous draft() turn; flush deferred tokens first.
++                flush();
++            }
++            const auto & t = batch_in.tokens;
++            bool is_round = n_tokens >= 2 && n_tokens <= MERGE_MAX_DRAFT + 1 &&
++                drafted_pos >= 0 && t[0].id == drafted_tok && t[0].pos[0] == drafted_pos && t[0].output;
++            for (int32_t k = 1; is_round && k < n_tokens; ++k) {
++                is_round = t[k].id != LLAMA_TOKEN_NULL && t[k].pos[0] == drafted_pos + k && t[k].output;
++            }
++            drafted_pos = -1;
++            if (is_round) {
++                lazy     = true;
++                lazy_acc = -1;
++                lazy_n   = n_tokens - 1;
++                lazy_pos = t[1].pos[0];
++                for (int32_t k = 0; k < lazy_n; ++k) {
++                    lazy_toks[k] = t[k + 1].id;
++                }
++                verify_h_rows[0] = n_tokens;
++                verify_row0[0]   = 0;
++                return true;
++            }
++            llama_memory_seq_rm(llama_get_memory(ctx_dft), 0, t[0].pos[0], -1);
++        }
++
+         const size_t row_bytes = (size_t) n_embd * sizeof(float);
+ 
+         // if kv is shared with target (e.g Gemma4), then we can skip this catch-up decode
+@@ -2310,6 +2556,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+ 
+         batch.clear();
+ 
++        llama_pos pad_pos = -1;
++
+         // keep track of which sequences are still drafting
+         int n_drafting = 0;
+         std::vector<bool> drafting(n_seq);
+@@ -2330,7 +2578,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+ 
+             // result_q is only set when the caller wants rejection, so it also gates the retune
+             if (dp.result_q) {
+-                spec_retune(smpls, smpls_cfg, llama_get_model(ctx_dft), seq_id, dp.temp, dp.seed);
++                spec_retune(smpls, smpls_cfg, llama_get_model(ctx_dft), seq_id, dp);
++                spec_sync_penalties(smpls[seq_id].get(), dp);
+             }
+ 
+             // a reset reseeds the chain, which breaks probabilistic drafting
+@@ -2338,6 +2587,27 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+                 common_sampler_reset(smpls[seq_id].get());
+             }
+ 
++            if (lazy && (lazy_acc < 0 || dp.pos0 != lazy_pos + lazy_acc)) {
++                flush();
++                batch.clear();
++            }
++            if (lazy) {
++                lazy = false;
++                for (int32_t j = 0; j < lazy_acc; ++j) {
++                    batch.set_embd_state_row(batch.add(lazy_toks[j], lazy_pos + j, seq_id, false), j);
++                }
++                i_last[seq_id] = batch.add(dp.id_last, dp.pos0, seq_id, true);
++                batch.set_embd_state_row(i_last[seq_id], lazy_acc);
++                if (this->params.n_max == 1 && lazy_acc == 0) {
++                    batch.set_embd_state_row(batch.add(dp.id_last, dp.pos0 + 1, seq_id, false), 0);
++                    pad_pos = dp.pos0 + 1;
++                }
++                if (params.ctx_tgt) {
++                    llama_prefetch_next(params.ctx_tgt, seq_id, &dp.id_last, 1, 0);
++                }
++                continue;
++            }
++
+             const int32_t idx = batch.add(dp.id_last, dp.pos0, seq_id, true);
+             batch.set_embd_state(idx, { pending_h[seq_id].data(), 1, (size_t) n_embd });
+ 
+@@ -2354,6 +2624,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+         }
+ 
+         int i = 0;
++        std::vector<float> cum_p(n_seq, 1.0f);
+ 
+         while (n_drafting > 0) {
+             // each step decodes under a different head, i.e. a different decoder layer, and
+@@ -2377,6 +2648,14 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+                 SPC_ERR("llama_process[%d] returned %d\n", i, ret);
+                 break;
+             }
++            if (pad_pos >= 0) {
++                llama_memory_seq_rm(llama_get_memory(ctx_dft), 0, pad_pos, -1);
++                pad_pos = -1;
++            }
++            if (i == 0 && merge && n_seq == 1) {
++                drafted_tok = dparams[0].id_last;
++                drafted_pos = dparams[0].pos0;
++            }
+ 
+             // rebuild the batch for the next step: the growing-KV paths re-add only the
+             // new token (the KV already holds the prefix), while chained heads re-add the
+@@ -2430,7 +2709,77 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+                     dp.result_q->emplace_back(cur_p->data, cur_p->data + cur_p->size);
+                 }
+ 
+-                if (params.n_max <= (int) result.size()) {
++                const int32_t seq_n_max = (adapt_mode == 1 || adapt_mode == 3) ? adapt_gear[seq_id] : params.n_max;
++                if (adapt_mode == 2 || adapt_mode == 4) {
++                    float qp = cur_p->size > 0 ? cur_p->data[0].p : 0.0f;
++                    if (cur_p->size > 0 && cur_p->data[0].id != id) {
++                        for (size_t c = 1; c < cur_p->size; ++c) {
++                            if (cur_p->data[c].id == id) {
++                                qp = cur_p->data[c].p;
++                                break;
++                            }
++                        }
++                    }
++                    const float p_raw = std::min(0.97f, adapt_q_bias + adapt_q_slope * qp);
++                    if (adapt_mode == 4) {
++                        const int32_t k_now = (int32_t) result.size();
++                        if (k_now >= 1 && k_now <= 8) {
++                            adapt_last_p[seq_id][k_now - 1] = p_raw;
++                        }
++                    }
++                    if (seq_n_max <= (int) result.size()) {
++                        drafting[seq_id] = false;
++                        n_drafting--;
++                        continue;
++                    }
++                    if (adapt_mode == 2) {
++                        cum_p[seq_id] *= p_raw;
++                        if ((int32_t) result.size() >= adapt_base && cum_p[seq_id] < adapt_conf_thr) {
++                            drafting[seq_id] = false;
++                            n_drafting--;
++                            continue;
++                        }
++                    } else {
++                        // Mode 4: Cascade Receding-Horizon MPC / Dinkelbach + optional MRAC calibration
++                        const int32_t k_now = (int32_t) result.size();
++                        const float p_cal = std::max(0.05f, std::min(0.98f, adapt_gamma[seq_id] * p_raw));
++                        cum_p[seq_id] *= p_cal;
++
++                        if (k_now >= adapt_base) {
++                            const float p_bar = std::max(0.15f, std::min(0.96f,
++                                    adapt_acc_ema[seq_id] / std::max(0.25f, adapt_tri_ema[seq_id])));
++                            const float lambda = std::max(0.02f, std::min(0.45f,
++                                    adapt_tok_ema[seq_id] / std::max(4.0f, adapt_ms_ema[seq_id])));
++                            const auto & dtm = adapt_dt_ms[seq_id];
++                            const int32_t rem = std::min<int32_t>(params.n_max, 8) - k_now;
++                            bool should_continue = false;
++                            if (rem > 0) {
++                                if (adapt_mpc) {
++                                    float gain = 0.0f;
++                                    float cost = 0.0f;
++                                    float pr   = cum_p[seq_id];
++                                    for (int32_t m = 1; m <= rem; ++m) {
++                                        pr   *= p_bar;
++                                        gain += pr;
++                                        cost += dtm[k_now + m];
++                                        if (gain > adapt_kappa * lambda * cost) {
++                                            should_continue = true;
++                                            break;
++                                        }
++                                    }
++                                } else {
++                                    const float dt_next = dtm[k_now + 1];
++                                    should_continue = (cum_p[seq_id] * p_bar) > (adapt_kappa * lambda * dt_next);
++                                }
++                            }
++                            if (!should_continue) {
++                                drafting[seq_id] = false;
++                                n_drafting--;
++                                continue;
++                            }
++                        }
++                    }
++                } else if (seq_n_max <= (int) result.size()) {
+                     drafting[seq_id] = false;
+                     n_drafting--;
+                     continue;
+@@ -2480,14 +2829,129 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+             if (dp.result->size() < (size_t) params.n_min) {
+                 dp.result->clear();
+             }
++            if (adapt_mode > 0) {
++                adapt_last_n[seq_id] = (int32_t) dp.result->size();
++            }
+         }
+     }
+ 
+-    void accept(llama_seq_id seq_id, uint16_t n_accepted, bool /*is_other*/) override {
++    void accept(llama_seq_id seq_id, uint16_t n_accepted, bool is_other) override {
+         if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
+             return;
+         }
+ 
++        if (adapt_mode > 0 && is_other) {
++            adapt_last_us[seq_id] = 0;
++            adapt_last_n[seq_id]  = 0;
++        } else if (adapt_mode == 1 && !is_other && adapt_last_n[seq_id] > 0) {
++            const float rate = (float) n_accepted / (float) adapt_last_n[seq_id];
++            adapt_ema[seq_id] = 0.80f * adapt_ema[seq_id] + 0.20f * rate;
++            if (adapt_gear[seq_id] < params.n_max && adapt_ema[seq_id] >= adapt_hi) {
++                adapt_gear[seq_id]++;
++                adapt_ema[seq_id] = 0.72f;
++            } else if (adapt_gear[seq_id] > adapt_base && adapt_ema[seq_id] < adapt_lo) {
++                adapt_gear[seq_id]--;
++                adapt_ema[seq_id] = 0.65f;
++            }
++            adapt_last_n[seq_id] = 0;
++        } else if (adapt_mode == 3 && !is_other && adapt_last_n[seq_id] > 0) {
++            const int32_t k = std::min<int32_t>(adapt_last_n[seq_id], 8);
++            const int32_t a = std::min<int32_t>((int32_t) n_accepted, k);
++            const int32_t trials = std::min<int32_t>(a + 1, k);
++            adapt_acc_ema[seq_id] = 0.84f * adapt_acc_ema[seq_id] + (float) a;
++            adapt_tri_ema[seq_id] = 0.84f * adapt_tri_ema[seq_id] + (float) trials;
++            const float p = std::max(0.05f, std::min(0.98f, adapt_acc_ema[seq_id] / std::max(0.1f, adapt_tri_ema[seq_id])));
++            const int64_t now_us = ggml_time_us();
++            if (adapt_last_us[seq_id] > 0) {
++                const float ms = (float) (now_us - adapt_last_us[seq_id]) * 1e-3f;
++                if (ms >= 5.0f && ms <= 250.0f) {
++                    auto & tm = adapt_t_ms[seq_id];
++                    tm[k] = 0.85f * tm[k] + 0.15f * ms;
++                }
++            }
++            adapt_last_us[seq_id] = now_us;
++            if (adapt_cooldown[seq_id] > 0) {
++                adapt_cooldown[seq_id]--;
++            } else {
++                const auto & tm = adapt_t_ms[seq_id];
++                const int32_t k_hi = std::min<int32_t>(params.n_max, 8);
++                auto score = [&](int32_t kk) -> float {
++                    float et = 1.0f;
++                    float pw = 1.0f;
++                    for (int32_t j = 0; j < kk; ++j) {
++                        pw *= p;
++                        et += pw;
++                    }
++                    return et / std::max(4.0f, tm[kk]);
++                };
++                const int32_t cur_g = adapt_gear[seq_id];
++                const float cur_v = score(cur_g);
++                int32_t best_g = cur_g;
++                float best_v = cur_v;
++                for (int32_t kk = adapt_base; kk <= k_hi; ++kk) {
++                    const float v = score(kk);
++                    if (v > best_v) {
++                        best_v = v;
++                        best_g = kk;
++                    }
++                }
++                if (best_g != cur_g && best_v > cur_v * (1.0f + adapt_hyst)) {
++                    adapt_gear[seq_id] = best_g;
++                    adapt_cooldown[seq_id] = 3;
++                }
++            }
++            adapt_last_n[seq_id] = 0;
++        } else if (adapt_mode == 4 && !is_other && adapt_last_n[seq_id] > 0) {
++            const int32_t k = std::min<int32_t>(adapt_last_n[seq_id], 8);
++            const int32_t a = std::min<int32_t>((int32_t) n_accepted, k);
++            const int32_t trials = std::min<int32_t>(a + 1, k);
++
++            // 1. Outer-loop Geometric-MLE local acceptance rate p_bar (~20-step EWMA)
++            adapt_acc_ema[seq_id] = 0.90f * adapt_acc_ema[seq_id] + (float) a;
++            adapt_tri_ema[seq_id] = 0.90f * adapt_tri_ema[seq_id] + (float) trials;
++
++            // 2. Outer-loop MRAC calibration gain gamma (Wald-unbiased martingale sum)
++            if (adapt_mrac_lr > 0.0f && trials > 0) {
++                float pred_acc = 0.0f;
++                const float g = adapt_gamma[seq_id];
++                for (int32_t j = 0; j < trials; ++j) {
++                    pred_acc += std::max(0.05f, std::min(0.98f, g * adapt_last_p[seq_id][j]));
++                }
++                const float innov = (float) a - pred_acc;
++                const float next_g = g + adapt_mrac_lr * (0.25f * innov) + 0.008f * (1.0f - g);
++                adapt_gamma[seq_id] = std::max(0.82f, std::min(1.15f, next_g));
++            }
++
++            // 3. Outer-loop online plant latency (t_base + dt[k]) & shadow price lambda
++            const int64_t now_us = ggml_time_us();
++            if (adapt_last_us[seq_id] > 0) {
++                const float ms = (float) (now_us - adapt_last_us[seq_id]) * 1e-3f;
++                if (ms >= 5.0f && ms <= 250.0f) {
++                    adapt_tok_ema[seq_id] = 0.95f * adapt_tok_ema[seq_id] + 0.05f * (float) (1 + a);
++                    adapt_ms_ema[seq_id]  = 0.95f * adapt_ms_ema[seq_id]  + 0.05f * ms;
++
++                    if (adapt_online_t) {
++                        auto & dtm = adapt_dt_ms[seq_id];
++                        float pred_ms = adapt_t_base[seq_id];
++                        for (int32_t j = 1; j <= k; ++j) {
++                            pred_ms += dtm[j];
++                        }
++                        // Huber-clipped residual prevents OS jitter from corrupting plant ID
++                        const float err = std::max(-6.0f, std::min(6.0f, ms - pred_ms));
++                        adapt_t_base[seq_id] = std::max(4.0f, std::min(150.0f, adapt_t_base[seq_id] + 0.10f * err));
++                        dtm[k] = std::max(1.5f, std::min(8.0f, dtm[k] + 0.03f * err));
++                    }
++                }
++            }
++            adapt_last_us[seq_id] = now_us;
++            adapt_last_n[seq_id] = 0;
++        }
++
++        if (lazy) {
++            lazy_acc = std::min<int32_t>(n_accepted, lazy_n);
++            return;
++        }
++
+         const int32_t n_rows = verify_h_rows[seq_id];
+         if (n_rows <= 0) {
+             return;
+@@ -4052,8 +4516,32 @@ void common_speculative_accept(common_speculative * spec, llama_seq_id seq_id, u
+     }
+ }
+ 
++int32_t common_speculative_n_keep(const common_speculative * spec) {
++    if (spec == nullptr || spec->impls.empty()) {
++        return 0;
++    }
++    if (spec->impls.size() == 1) {
++        return spec->impls[0]->n_keep();
++    }
++    if (spec->impl_last.size() == 1 && spec->impl_last[0] != nullptr) {
++        return spec->impl_last[0]->n_keep();
++    }
++    return 0;
++}
++
++void common_speculative_flush(common_speculative * spec) {
++    if (spec == nullptr) {
++        return;
++    }
++    for (auto & impl : spec->impls) {
++        impl->flush();
++    }
++}
++
+ // TODO: support the case of more than one speculative implementations having a state
+ bool common_speculative_get_state(common_speculative * spec, llama_seq_id seq_id, std::vector<uint8_t> & data) {
++    common_speculative_flush(spec);
++
+     if (spec == nullptr) {
+         return false;
+     }
+diff --git a/common/speculative.h b/common/speculative.h
+index 949114f..bca4ab5 100644
+--- a/common/speculative.h
++++ b/common/speculative.h
+@@ -76,9 +76,16 @@ struct common_speculative_draft_params {
+     // candidate distribution per drafted token; set it to make draft-simple, draft-mtp and draft-dflash2 sample
+     std::vector<std::vector<llama_token_data>> * result_q = nullptr;
+ 
+-    // the target's temp and seed, read only when the drafter samples probabilistically
+-    float    temp = 1.0f;
+-    uint32_t seed = LLAMA_DEFAULT_SEED;
++    // the target's sampling params, mirrored into the drafter when sampling probabilistically
++    float    temp            = 1.0f;
++    uint32_t seed            = LLAMA_DEFAULT_SEED;
++    int32_t  top_k           = 10;
++    float    top_p           = 1.0f;
++    float    min_p           = 0.0f;
++    int32_t  penalty_last_n  = 0;
++    float    penalty_repeat  = 1.0f;
++    float    penalty_freq    = 0.0f;
++    float    penalty_present = 0.0f;
+ };
+ 
+ common_speculative_draft_params & common_speculative_get_draft_params(common_speculative * spec, llama_seq_id seq_id);
+@@ -95,6 +102,12 @@ void common_speculative_draft(common_speculative * spec);
+ // informs the speculative context that n_accepted tokens were accepted by the target model
+ void common_speculative_accept(common_speculative * spec, llama_seq_id, uint16_t n_accepted);
+ 
++// call before a target decode: finishes work of the last round that the next draft did not pick up
++void common_speculative_flush(common_speculative * spec);
++
++// number of tokens of the last draft that must stay in the draft context
++int32_t common_speculative_n_keep(const common_speculative * spec);
++
+ // (optional) get/set internal state
+ bool common_speculative_get_state(common_speculative * spec, llama_seq_id seq_id, std::vector<uint8_t> & data);
+ void common_speculative_set_state(common_speculative * spec, llama_seq_id seq_id, const std::vector<uint8_t> & data);
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index a25c4de..d1865aa 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -1223,9 +1223,18 @@ void llama_context::synchronize() {
+         return;
+     }
+ 
++    static const bool sync_cache_env = [] {
++        const char * e = getenv("LLAMA_CTX_SYNC_CACHE");
++        return e == nullptr || *e == '\0' || atoi(e) != 0;
++    }();
++    if (sync_cache_env && sched_synced && n_queued_tokens == 0) {
++        return;
++    }
++
+     {
+         const int64_t t0 = ggml_trace_enabled() ? ggml_trace_now_ns() : 0;
+         ggml_backend_sched_synchronize(sched.get());
++        sched_synced = true;
+         if (t0) {
+             ggml_trace_event("sync", t0, ggml_trace_now_ns(), trace_id, 0);
+         }
+@@ -2267,6 +2276,7 @@ void llama_context::graph_cache_select(const llama_ubatch & ubatch, const llama_
+     if (gf_res_prev_active != nullptr && gf_res_prev_active == gf_res_prev[idx].get() && graph_cache_key_active == key) {
+         return; // the active graph has this shape
+     }
++    sched_synced = false;
+ 
+     auto find = [&]() {
+         return std::find_if(graph_cache.begin(), graph_cache.end(), [&](const graph_cache_entry & e) { return e.key == key; });
+@@ -2414,6 +2424,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
+ 
+     // set the input data for the input tensors
+     {
++        sched_synced = false;
+         //const auto t_start_us = ggml_time_us();
+ 
+         // FIXME this call causes a crash if any model inputs were not used in the graph and were therefore not allocated
+@@ -3861,6 +3872,7 @@ ggml_status llama_context::graph_compute(
+ 
+     invalidate_family_deferred_logits();
+ 
++    sched_synced = false;
+     auto status = ggml_backend_sched_graph_compute_async(sched.get(), gf);
+     if (status != GGML_STATUS_SUCCESS) {
+         LLAMA_LOG_ERROR("%s: ggml_backend_sched_graph_compute_async failed with error %d\n", __func__, status);
+diff --git a/src/llama-context.h b/src/llama-context.h
+index 72cf040..0c9f8b9 100644
+--- a/src/llama-context.h
++++ b/src/llama-context.h
+@@ -469,6 +469,7 @@ private:
+     sched_params sched_params_cur;
+ 
+     bool sched_need_reserve = true;
++    bool sched_synced       = false;
+ 
+     // whether the reserve graph has a logits tensor, set in sched_reserve()
+     // true until then, because the first output_reserve() runs before any graph is reserved
+diff --git a/tools/server/server-common.cpp b/tools/server/server-common.cpp
+index 6ccf520..bc5b708 100644
+--- a/tools/server/server-common.cpp
++++ b/tools/server/server-common.cpp
+@@ -1730,7 +1730,70 @@ json oaicompat_chat_params_parse(
+     common_chat_session_params session_params;
+     session_params.echo = json_value(body, "echo", false);
+     session_params.media_marker = media_marker;
+-    out_session = common_chat_session(opt.tmpls.get(), vocab, inputs, session_params);
++
++    // LLAMA_SERVER_PREFIX_CACHE (default 1): cache rendered Jinja chat template for identical prefix messages[0..N-2]
++    static const bool prefix_cache_on = [] {
++        const char * e = getenv("LLAMA_SERVER_PREFIX_CACHE");
++        return e == nullptr || *e == '\0' || atoi(e) != 0;
++    }();
++    bool session_cached = false;
++    if (prefix_cache_on && out_files.empty() && !has_tools && !session_params.echo &&
++            opt.use_jinja && opt.tmpls != nullptr &&
++            messages.size() >= 2 && messages.back().is_object() &&
++            json_value(messages.back(), "role", std::string()) == "user" &&
++            messages.back().contains("content") && messages.back().at("content").is_string()) {
++        const std::string pcache_last_user = messages.back().at("content").get<std::string>();
++        if (!pcache_last_user.empty() && pcache_last_user.find("<|") == std::string::npos) {
++            json prefix_msgs = json::array();
++            for (size_t i = 0; i + 1 < messages.size(); ++i) {
++                prefix_msgs.push_back(messages[i]);
++            }
++            std::string pcache_key = prefix_msgs.dump();
++            pcache_key.push_back('\0');
++            pcache_key += inputs.enable_thinking ? "1" : "0";
++            pcache_key += inputs.add_generation_prompt ? "1" : "0";
++            pcache_key += inputs.force_pure_content ? "1" : "0";
++            pcache_key += std::to_string((uintptr_t) opt.tmpls.get());
++            for (const auto & kv : inputs.chat_template_kwargs) {
++                pcache_key.push_back('\x01');
++                pcache_key += kv.first;
++                pcache_key.push_back('=');
++                pcache_key += kv.second;
++            }
++            struct jinja_prefix_entry {
++                std::mutex mu;
++                std::string key;
++                std::string before;
++                std::string after;
++                common_chat_session session;
++            };
++            static jinja_prefix_entry jcache;
++            {
++                std::lock_guard<std::mutex> lk(jcache.mu);
++                if (!jcache.key.empty() && jcache.key == pcache_key) {
++                    out_session = jcache.session;
++                    out_session.replace_prompt_parts(jcache.before, pcache_last_user, jcache.after);
++                    session_cached = true;
++                }
++            }
++            if (!session_cached) {
++                out_session = common_chat_session(opt.tmpls.get(), vocab, inputs, session_params);
++                const std::string full = out_session.prompt().str();
++                const size_t pos = full.rfind(pcache_last_user);
++                if (pos != std::string::npos && pos > full.size() / 2) {
++                    std::lock_guard<std::mutex> lk(jcache.mu);
++                    jcache.key     = std::move(pcache_key);
++                    jcache.before  = full.substr(0, pos);
++                    jcache.after   = full.substr(pos + pcache_last_user.size());
++                    jcache.session = out_session;
++                }
++                session_cached = true;
++            }
++        }
++    }
++    if (!session_cached) {
++        out_session = common_chat_session(opt.tmpls.get(), vocab, inputs, session_params);
++    }
+ 
+     llama_params["prompt"] = out_session.prompt().str();
+ 
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index 4f23ab9..079fd65 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -45,7 +45,15 @@
+ #include <windows.h>
+ #endif
+ 
+-constexpr int HTTP_POLLING_SECONDS = 1;
++constexpr int HTTP_POLLING_MS = 5;
++static int server_http_polling_ms() {
++    static const int v = [] {
++        const char * e = getenv("LLAMA_HTTP_POLLING_MS");
++        int x = (e && *e) ? atoi(e) : HTTP_POLLING_MS;
++        return x > 0 ? x : HTTP_POLLING_MS;
++    }();
++    return v;
++}
+ 
+ static common_speculative_output_limits server_output_limits(const common_params & params) {
+     if (!params.mmproj.path.empty()) {
+@@ -728,6 +736,8 @@ struct server_slot {
+ 
+             t_last_used = ggml_time_us();
+ 
++            common_speculative_flush(spec);
++
+             state = SLOT_STATE_IDLE;
+ 
+             // do not keep context of the child slots - the parent's context is enough
+@@ -4213,17 +4223,25 @@ private:
+                         slot.spec_prompt = slot.prompt.tokens.get_text_tokens();
+ 
+                         const bool spec_reject = slot.use_spec_rejection();
++                        const auto & sp = slot.task->params.sampling;
+ 
+                         common_speculative_get_draft_params(spec.get(), slot.id) = {
+-                            /* .drafting = */ true,
+-                            /* .n_max    = */ n_draft_max,
+-                            /* .pos0     = */ slot.prompt.tokens.pos_next(),
+-                            /* .id_last  = */ slot.sampled,
+-                            /* .prompt   = */ &slot.spec_prompt,
+-                            /* .result   = */ &slot.spec_draft,
+-                            /* .result_q = */ spec_reject ? &slot.spec_draft_q : nullptr,
+-                            /* .temp     = */ slot.task->params.sampling.temp,
+-                            /* .seed     = */ slot.task->params.sampling.seed,
++                            /* .drafting        = */ true,
++                            /* .n_max           = */ n_draft_max,
++                            /* .pos0            = */ slot.prompt.tokens.pos_next(),
++                            /* .id_last         = */ slot.sampled,
++                            /* .prompt          = */ &slot.spec_prompt,
++                            /* .result          = */ &slot.spec_draft,
++                            /* .result_q        = */ spec_reject ? &slot.spec_draft_q : nullptr,
++                            /* .temp            = */ sp.temp,
++                            /* .seed            = */ sp.seed,
++                            /* .top_k           = */ sp.top_k,
++                            /* .top_p           = */ sp.top_p,
++                            /* .min_p           = */ sp.min_p,
++                            /* .penalty_last_n  = */ sp.penalty_last_n,
++                            /* .penalty_repeat  = */ sp.penalty_repeat,
++                            /* .penalty_freq    = */ sp.penalty_freq,
++                            /* .penalty_present = */ sp.penalty_present,
+                         };
+ 
+                         drafting.push_back(&slot);
+@@ -4234,13 +4252,18 @@ private:
+ 
+         // generate the actual drafts (if any)
+         if (!drafting.empty()) {
+-            queue_tasks.yield_to_queue([&]() {
++            auto run_draft = [&]() {
+                 const int64_t t_tr = ggml_trace_enabled() ? ggml_trace_now_ns() : 0;
+                 common_speculative_draft(spec.get());
+                 if (t_tr) {
+                     ggml_trace_event("srv_draft", t_tr, ggml_trace_now_ns(), 0, 0);
+                 }
+-            });
++            };
++            if (slots.size() == 1) {
++                queue_tasks.yield_to_queue_fast(std::move(run_draft));
++            } else {
++                queue_tasks.yield_to_queue(std::move(run_draft));
++            }
+         }
+ 
+         // make checkpoints if needed
+@@ -4258,7 +4281,7 @@ private:
+                     GGML_ASSERT(ckpt.load_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
+                 }
+ 
+-                if (!llama_memory_seq_rm(llama_get_memory(ctx_dft), slot.id, ckpt.pos_max + 1, -1)) {
++                if (!llama_memory_seq_rm(llama_get_memory(ctx_dft), slot.id, ckpt.pos_max + 1 + common_speculative_n_keep(spec.get()), -1)) {
+                     GGML_ABORT("failed to remove sequence %d\n", slot.id);
+                 }
+             }
+@@ -5135,8 +5158,9 @@ private:
+         // yield to the queue, so we can still handle metrics tasks while decoding
+         // note: the sync is done here too, so that the wait is also covered by the yield
+         int ret = 0;
+-        queue_tasks.yield_to_queue([&]() {
++        auto run_decode = [&]() {
+             const int64_t t_tr = ggml_trace_enabled() ? ggml_trace_now_ns() : 0;
++            common_speculative_flush(spec.get());
+             ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
+             if (ret == 0 && has_output) {
+                 llama_synchronize(ctx_tgt);
+@@ -5144,7 +5168,12 @@ private:
+             if (t_tr) {
+                 ggml_trace_event("srv_tgt_decode", t_tr, ggml_trace_now_ns(), batch.view.size(), 0);
+             }
+-        });
++        };
++        if (slots.size() == 1 && batch.view.size() <= 8) {
++            queue_tasks.yield_to_queue_fast(std::move(run_decode));
++        } else {
++            queue_tasks.yield_to_queue(std::move(run_decode));
++        }
+ 
+         if (ret != 0) {
+             // a failing batch is retried in halves, so with a single token the one at `off` is the one that cannot
+@@ -5216,13 +5245,18 @@ private:
+         //       ref: https://github.com/ggml-org/llama.cpp/pull/22728#issuecomment-4400925384
+         if (spec) {
+             bool ok = true;
+-            queue_tasks.yield_to_queue([&]() {
++            auto run_spec_proc = [&]() {
+                 const int64_t t_tr = ggml_trace_enabled() ? ggml_trace_now_ns() : 0;
+                 ok = common_speculative_process(spec.get(), batch.view);
+                 if (t_tr) {
+                     ggml_trace_event("srv_spec_process", t_tr, ggml_trace_now_ns(), batch.view.size(), 0);
+                 }
+-            });
++            };
++            if (slots.size() == 1) {
++                queue_tasks.yield_to_queue_fast(std::move(run_spec_proc));
++            } else {
++                queue_tasks.yield_to_queue(std::move(run_spec_proc));
++            }
+ 
+             if (!ok) {
+                 SRV_ERR("%s", "failed to process speculative batch\n");
+@@ -5545,7 +5579,7 @@ private:
+     }
+ 
+     server_response_reader get_response_reader() {
+-        return server_response_reader(queue_tasks, queue_results, HTTP_POLLING_SECONDS);
++        return server_response_reader(queue_tasks, queue_results, server_http_polling_ms());
+     }
+ 
+     //
+@@ -5754,7 +5788,7 @@ struct server_res_generator : server_res_spipe {
+     server_response_reader rd;
+     server_queue * queue_awake = nullptr; // set while this response keeps the server awake
+     server_res_generator(server_queue & queue_tasks, server_response & queue_results, int sleep_idle_seconds, bool bypass_sleep = false)
+-            : rd(queue_tasks, queue_results, HTTP_POLLING_SECONDS) {
++            : rd(queue_tasks, queue_results, server_http_polling_ms()) {
+         // fast path in case sleeping is disabled
+         bypass_sleep |= sleep_idle_seconds < 0;
+         if (!bypass_sleep) {
+@@ -5832,7 +5866,60 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
+         // process prompt
+         std::vector<server_tokens> inputs;
+ 
+-        if (chat_session.has_template()) {
++        // LLAMA_SERVER_PREFIX_CACHE (default 1): cache tokenized prefix up to the last special turn boundary for text-only requests
++        static const bool tok_prefix_cache = [] {
++            const char * e = getenv("LLAMA_SERVER_PREFIX_CACHE");
++            return e == nullptr || *e == '\0' || atoi(e) != 0;
++        }();
++        bool tok_cached = false;
++        if (tok_prefix_cache && files.empty() && (chat_session.has_template() || prompt.is_string())) {
++            const std::string text = chat_session.has_template() ? chat_session.prompt().str() : prompt.get<std::string>();
++            const std::string & marker = chat_session.media_marker();
++            if (marker.empty() || text.find(marker) == std::string::npos) {
++                size_t split_pos = std::string::npos;
++                for (const char * delim : { "<|turn>user", "<|im_start|>user", "<start_of_turn>user" }) {
++                    size_t p = text.rfind(delim);
++                    if (p != std::string::npos && p >= 64) {
++                        split_pos = p;
++                        break;
++                    }
++                }
++                if (split_pos != std::string::npos) {
++                    struct tok_prefix_entry {
++                        std::mutex mu;
++                        const llama_vocab * vocab = nullptr;
++                        std::string prefix;
++                        llama_tokens tokens;
++                    };
++                    static tok_prefix_entry tcache;
++                    llama_tokens toks;
++                    {
++                        std::lock_guard<std::mutex> lk(tcache.mu);
++                        if (tcache.vocab == ctx_server.vocab &&
++                                tcache.prefix.size() == split_pos &&
++                                std::memcmp(tcache.prefix.data(), text.data(), split_pos) == 0) {
++                            toks = tcache.tokens;
++                        }
++                    }
++                    if (toks.empty()) {
++                        std::string pfx(text.data(), split_pos);
++                        toks = common_tokenize(ctx_server.vocab, pfx, /* add_special */ true, /* parse_special */ true);
++                        std::lock_guard<std::mutex> lk(tcache.mu);
++                        tcache.vocab  = ctx_server.vocab;
++                        tcache.prefix = std::move(pfx);
++                        tcache.tokens = toks;
++                    }
++                    llama_tokens tail = common_tokenize(ctx_server.vocab, text.substr(split_pos), /* add_special */ false, /* parse_special */ true);
++                    toks.insert(toks.end(), tail.begin(), tail.end());
++                    inputs.emplace_back(toks, ctx_server.mctx != nullptr);
++                    tok_cached = true;
++                }
++            }
++        }
++
++        if (tok_cached) {
++            // already populated via prefix cache
++        } else if (chat_session.has_template()) {
+             // OAI compatible chat path, the session holds the rendered prompt split into template and user input parts
+             inputs.push_back(tokenize_chat_prompt(ctx_server.vocab, ctx_server.mctx, chat_session, files, params.chat_input_special, ctx_server.init_opt));
+         } else if (res_type != TASK_RESPONSE_TYPE_NONE && ctx_server.mctx != nullptr) {
+@@ -6726,7 +6813,7 @@ void server_routes::init_routes() {
+         };
+ 
+         auto post_control = [&](server_control_action action, std::vector<float> && audio) {
+-            server_response_reader ctl(queue_tasks, queue_results, HTTP_POLLING_SECONDS);
++            server_response_reader ctl(queue_tasks, queue_results, server_http_polling_ms());
+             server_task task(SERVER_TASK_TYPE_CONTROL);
+             task.id                     = ctl.get_new_id();
+             task.params.control_action  = action;
+diff --git a/tools/server/server-queue.cpp b/tools/server/server-queue.cpp
+index bd3d89e..8bcc3cd 100644
+--- a/tools/server/server-queue.cpp
++++ b/tools/server/server-queue.cpp
+@@ -27,6 +27,16 @@ static bool task_resets_idle_timer(server_task_type type) {
+     return type != SERVER_TASK_TYPE_METRICS;
+ }
+ 
++void server_queue::update_real_queued_tasks_locked() {
++    size_t n = 0;
++    for (const auto & t : queue_tasks) {
++        if (t.type != SERVER_TASK_TYPE_NEXT_RESPONSE) {
++            n++;
++        }
++    }
++    n_real_queued_tasks.store(n, std::memory_order_release);
++}
++
+ int server_queue::post(server_task && task, bool front) {
+     std::unique_lock<std::mutex> lock(mutex_tasks);
+     GGML_ASSERT(task.id != -1);
+@@ -42,6 +52,7 @@ int server_queue::post(server_task && task, bool front) {
+     } else {
+         queue_tasks.push_back(std::move(task));
+     }
++    update_real_queued_tasks_locked();
+     if (reset_timer) {
+         time_last_task = ggml_time_ms();
+     }
+@@ -68,6 +79,7 @@ int server_queue::post(std::vector<server_task> && tasks, bool front) {
+             queue_tasks.push_back(std::move(task));
+         }
+     }
++    update_real_queued_tasks_locked();
+     if (reset_timer) {
+         time_last_task = ggml_time_ms();
+     }
+@@ -104,6 +116,7 @@ void server_queue::pop_deferred_tasks(int id_slot) {
+             std::make_move_iterator(queue_tasks_deferred.begin()),
+             std::make_move_iterator(queue_tasks_deferred.end()));
+     queue_tasks_deferred.clear();
++    update_real_queued_tasks_locked();
+ 
+     time_last_task = ggml_time_ms();
+     condition_tasks.notify_one();
+@@ -149,6 +162,7 @@ bool server_queue::process_new_tasks(bool is_yielding) {
+         }
+         server_task task = std::move(queue_tasks.front());
+         queue_tasks.pop_front();
++        update_real_queued_tasks_locked();
+         lock.unlock();
+ 
+         QUE_DBG("processing task, id = %d\n", task.id);
+@@ -265,6 +279,7 @@ void server_queue::yield_to_queue(std::function<void()> && work) {
+             queue_tasks.push_front(std::move(queue_tasks_unhandled.back()));
+             queue_tasks_unhandled.pop_back();
+         }
++        update_real_queued_tasks_locked();
+ 
+         // make sure to avoid idle timeout here
+         time_last_task = ggml_time_ms();
+@@ -291,6 +306,18 @@ void server_queue::yield_to_queue(std::function<void()> && work) {
+     }
+ }
+ 
++void server_queue::yield_to_queue_fast(std::function<void()> && work) {
++    static const bool fast_n1 = [] {
++        const char * e = getenv("LLAMA_SERVER_FAST_N1");
++        return e == nullptr || *e == '\0' || atoi(e) != 0;
++    }();
++    if (fast_n1 && n_real_queued_tasks.load(std::memory_order_acquire) == 0) {
++        work();
++        return;
++    }
++    yield_to_queue(std::move(work));
++}
++
+ void server_queue::start_loop(int64_t idle_sleep_ms) {
+     time_last_task = ggml_time_ms();
+ 
+@@ -472,8 +499,8 @@ server_task_result_ptr server_response::recv(const std::unordered_set<int> & id_
+     // should never reach here
+ }
+ 
+-server_task_result_ptr server_response::recv_with_timeout(const std::unordered_set<int> & id_tasks, int timeout) {
+-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(timeout);
++server_task_result_ptr server_response::recv_with_timeout(const std::unordered_set<int> & id_tasks, int timeout_ms) {
++    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+     while (true) {
+         std::unique_lock<std::mutex> lock(mutex_results);
+ 
+@@ -577,7 +604,7 @@ bool server_response_reader::has_next() const {
+ // note: if one error is received, it will stop further processing and return error result
+ server_task_result_ptr server_response_reader::next(const std::function<bool()> & should_stop) {
+     while (true) {
+-        server_task_result_ptr result = queue_results.recv_with_timeout(id_tasks, polling_interval_seconds);
++        server_task_result_ptr result = queue_results.recv_with_timeout(id_tasks, polling_interval_ms);
+         if (result == nullptr) {
+             // timeout, check stop condition
+             if (should_stop()) {
+diff --git a/tools/server/server-queue.h b/tools/server/server-queue.h
+index 2e3f628..e0b7563 100644
+--- a/tools/server/server-queue.h
++++ b/tools/server/server-queue.h
+@@ -2,6 +2,7 @@
+ 
+ #include "server-task.h"
+ 
++#include <atomic>
+ #include <condition_variable>
+ #include <deque>
+ #include <exception>
+@@ -20,6 +21,8 @@ private:
+     bool req_stop_sleeping = false;
+     int64_t time_last_task = 0;
+     int n_inflight = 0; // requests that keep the server awake, see wait_until_no_sleep()
++    std::atomic<size_t> n_real_queued_tasks { 0 };
++    void update_real_queued_tasks_locked();
+ 
+     // queues
+     std::deque<server_task> queue_tasks;
+@@ -109,6 +112,10 @@ public:
+     // tasks declined by callback_new_task are put back in the queue once this returns
+     void yield_to_queue(std::function<void()> && work);
+ 
++    // Fast path for short single-slot decode/spec steps (LLAMA_SERVER_FAST_N1=0 disables):
++    // skips waking the worker thread + mutex/condvar round-trip when no tasks are queued.
++    void yield_to_queue_fast(std::function<void()> && work);
++
+     // for metrics
+     size_t queue_tasks_deferred_size() {
+         std::unique_lock<std::mutex> lock(mutex_tasks);
+@@ -186,9 +193,9 @@ public:
+     // after terminate(), return the pending results first, then an ERROR_TYPE_UNAVAILABLE error
+     server_task_result_ptr recv(const std::unordered_set<int> & id_tasks);
+ 
+-    // same as recv(), but have timeout in seconds
++    // same as recv(), but have timeout in milliseconds
+     // if timeout is reached, nullptr is returned
+-    server_task_result_ptr recv_with_timeout(const std::unordered_set<int> & id_tasks, int timeout);
++    server_task_result_ptr recv_with_timeout(const std::unordered_set<int> & id_tasks, int timeout_ms);
+ 
+     // single-task version of recv()
+     server_task_result_ptr recv(int id_task);
+@@ -213,15 +220,15 @@ struct server_response_reader {
+     server_response & queue_results;
+     size_t received_count = 0;
+     bool cancelled = false;
+-    int polling_interval_seconds;
++    int polling_interval_ms;
+ 
+     // tracking generation state and partial tool calls
+     // only used by streaming completions
+     std::vector<task_result_state> states;
+ 
+-    // should_stop function will be called each polling_interval_seconds
+-    server_response_reader(server_queue & queue_tasks, server_response & queue_results, int polling_interval_seconds)
+-        : queue_tasks(queue_tasks), queue_results(queue_results), polling_interval_seconds(polling_interval_seconds) {}
++    // should_stop function will be called each polling_interval_ms
++    server_response_reader(server_queue & queue_tasks, server_response & queue_results, int polling_interval_ms)
++        : queue_tasks(queue_tasks), queue_results(queue_results), polling_interval_ms(polling_interval_ms) {}
+     ~server_response_reader() {
+         stop();
+     }
+-- 
+2.50.1 (Apple Git-155)
+

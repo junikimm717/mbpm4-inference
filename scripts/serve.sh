@@ -35,8 +35,17 @@ export LLAMA_MTP_SHARE_OUTPUT=${LLAMA_MTP_SHARE_OUTPUT:-1}
 case "$PROFILE" in
   fast)
     MODEL_TAGS="${MODEL_TAGS:-model=${DISPLAY_NAME},profile=agent,label=Agent,thinking}"
+    # 0051: Cascade Receding-Horizon MPC / Dinkelbach adaptive MTP drafting up to n_max=7
+    # using raw calibrated V2 MTP probabilities (Q_BIAS=0, Q_SLOPE=1, KAPPA=1.00).
+    # (override with LLAMA_MTP_ADAPT=2 LLAMA_MTP_ADAPT_CONF=0.60 for fixed-threshold survival,
+    #  or LLAMA_MTP_ADAPT=0 DRAFT_N_MAX=4 DRAFT_P_MIN=0.6 to revert to fixed-depth drafting)
+    export LLAMA_MTP_ADAPT=${LLAMA_MTP_ADAPT:-4}
+    export LLAMA_MTP_ADAPT_KAPPA=${LLAMA_MTP_ADAPT_KAPPA:-1.00}
+    export LLAMA_MTP_ADAPT_Q_BIAS=${LLAMA_MTP_ADAPT_Q_BIAS:-0.0}
+    export LLAMA_MTP_ADAPT_Q_SLOPE=${LLAMA_MTP_ADAPT_Q_SLOPE:-1.0}
+    export LLAMA_TOOLS_GRAMMAR_AUTO=${LLAMA_TOOLS_GRAMMAR_AUTO:-0}
     SPEC=(-md "$MTP_PATH" --spec-type draft-mtp,ngram-sam
-          --spec-draft-n-max "${DRAFT_N_MAX:-4}" --spec-draft-p-min "${DRAFT_P_MIN:-0.6}"
+          --spec-draft-n-max "${DRAFT_N_MAX:-7}" --spec-draft-p-min "${DRAFT_P_MIN:-0.0}"
           --spec-draft-sampling "${DRAFT_SAMPLING:-probabilistic}"
           --spec-ngram-sam-n-match 16 --spec-ngram-sam-n-min 48 --spec-ngram-sam-n-max 64)
     MODE_ARGS=(--reasoning-format deepseek --temp 1.0 --top-p 0.95 --top-k 20 --min-p 0.0)

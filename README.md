@@ -27,10 +27,10 @@ Measured on an M4 Pro (20-core GPU, 24 GB unified memory) with speculative decod
 | Workload | Typical speed | Notes |
 |---|---|---|
 | **Open-ended chat in `pi`** | **~85 tok/s** | `temp=1.0`, thinking on; ~2.3 s TTFT |
-| **Translation (EN / KO / ES)** | **~96–100 tok/s** | `PROFILE=translate`, V3-KO MTP; ~174 ms TTFT, ~484 ms med total |
+| **Translation (EN / KO / ES)** | **~100–104 tok/s** | `PROFILE=translate`, V3-KO MTP; ~166 ms TTFT, ~453 ms med total |
 | **Long-context coding / analysis (38K–76K)** | **~102–114 tok/s** | Prefill ~567 tok/s, 3/3 needle recall, 16.8 GiB RSS |
-| **Short-context writing & reasoning** | **~107–108 tok/s** | Up to ~128 tok/s on greedy code writing |
-| **Code edits & rewrites** | **~190–199 tok/s** | Driven by `ngram-sam` suffix-automaton copy |
+| **Short-context writing & reasoning** | **~112 tok/s** | Cascade MPC adaptive MTP (`n_max=7`); up to ~135 tok/s on greedy code writing |
+| **Code edits & rewrites** | **~200–203 tok/s** | Driven by `ngram-sam` suffix-automaton copy |
 | **Plain decode (no spec decoding)** | **~63.5 tok/s** | Prefill ~734 tok/s (up from 49.3 tok/s stock) |
 
 ## What's under the hood
@@ -40,9 +40,10 @@ Measured on an M4 Pro (20-core GPU, 24 GB unified memory) with speculative decod
 - **Custom distilled speculative drafters:** On-policy `K=4` distilled `Q8_0` MTP heads (`V2` general, `V3-KO`
   multilingual/translate) matched to the 2-bit target, sharing the target's `Q6_K` `output.weight` (−587 MiB RAM),
   paired with `ngram-sam` (~50 KB RAM) for copy-heavy edits.
-- **50-patch Metal & runtime series (`patches/series/`):** Fused Metal kernels (hyper-connections, Gated-DeltaNet, MoE,
+- **51-patch Metal & runtime series (`patches/series/`):** Fused Metal kernels (hyper-connections, Gated-DeltaNet, MoE,
   Hadamard-512 1-bit LM-head shortlist), sparse Metal `KV_ROWS` above 8K depth, async SSD prefetch, recorded Metal
-  compute-encoder replay cache, and deferred UMA readbacks push GPU busy to **~95.8%**. Every patch has an env-var kill switch.
+  compute-encoder replay cache, deferred UMA readbacks, adaptive MTP drafting (`n_max=7`), and fast `n=1` server/prefix
+  caching push GPU busy to **~95.8%**. Every patch has an env-var kill switch.
 
 ## Repo layout
 
@@ -51,8 +52,8 @@ Makefile                Top-level commands (build, model, serve, translate, gui,
 config.env              Pinned llama.cpp commit, HF repos/revisions, quant, context size
 scripts/                Build, download, serve, gui, pi, and benchmark scripts (8 files)
 patches/
-  README.md             One-row summary + kill switch for every shipped patch (0001–0050)
-  series/               50 ordered patches applied cleanly onto pinned llama.cpp
+  README.md             One-row summary + kill switch for every shipped patch (0001–0051)
+  series/               51 ordered patches applied cleanly onto pinned llama.cpp
 chat-agent/             Preact + Node local web UI (Agent chat + live Translate workspaces)
 pi-agent/               Local pi coding agent config, lean SYSTEM.md, and tok/s footer extension
 tools/                  A/B harness, GPU lock, roofline model, Metal/trace analysis, MTP distillation
