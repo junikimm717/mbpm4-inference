@@ -1,4 +1,4 @@
-import { useState, useEffect, useLayoutEffect, useRef } from "preact/hooks";
+import { useState, useEffect, useLayoutEffect, useMemo, useRef } from "preact/hooks";
 import { api, streamSSE } from "../../lib/api.js";
 import { createTurnTracker } from "../../lib/telemetry.js";
 import { extractPlainText } from "../../lib/format.js";
@@ -10,6 +10,7 @@ import {
 import { ErrorBanner } from "../../components/ErrorBanner.jsx";
 import { HwStatus } from "../../components/HwStatus.jsx";
 import { MarkdownView } from "../../components/MarkdownView.jsx";
+import { ThinkingBlock } from "../../components/ThinkingBlock.jsx";
 import { MetricsLine } from "../../components/MetricsLine.jsx";
 import { ImageLightbox } from "../../components/ImageLightbox.jsx";
 import { Sidebar } from "./Sidebar.jsx";
@@ -81,7 +82,7 @@ export function ChatWorkspace({
 
   useLayoutEffect(() => {
     if (autoScrollRef.current) scrollToBottom(false);
-  }, [session?.id, session?.messages?.length, streamBubble?.text, streamBubble?.reasoning]);
+  }, [session?.id, session?.messages?.length, streamBubble?.text?.length, streamBubble?.reasoning?.length]);
 
   // ── Session loading & lifecycle ─────────────────────────────────────────
   async function refreshSessions() {
@@ -279,6 +280,18 @@ export function ChatWorkspace({
     let streamErr = null;
     let aborted = false;
 
+    let dirty = false;
+    let rafId = 0;
+    let timerId = 0;
+    let lastPaintAt = 0;
+
+    const minPaintGap = () => {
+      const n = fullText.length + fullReasoning.length;
+      if (n > 40000) return 64;
+      if (n > 12000) return 48;
+      return 32;
+    };
+
     const paint = () => {
       const now = performance.now();
       const waitSec = (now - reqStart) / 1000;
@@ -299,8 +312,35 @@ export function ChatWorkspace({
       });
     };
 
-    paint();
-    const ticker = setInterval(paint, 150);
+    const flushPaint = () => {
+      rafId = 0;
+      timerId = 0;
+      dirty = false;
+      lastPaintAt = performance.now();
+      paint();
+    };
+
+    const schedulePaint = () => {
+      dirty = true;
+      if (rafId || timerId) return;
+      const elapsed = performance.now() - lastPaintAt;
+      const gap = minPaintGap();
+      if (elapsed >= gap) {
+        rafId = requestAnimationFrame(flushPaint);
+      } else {
+        timerId = setTimeout(() => {
+          timerId = 0;
+          if (dirty) rafId = requestAnimationFrame(flushPaint);
+        }, gap - elapsed);
+      }
+    };
+
+    flushPaint();
+    const ticker = setInterval(() => {
+      if (!firstTokAt || (performance.now() - lastPaintAt >= 250 && !rafId && !timerId)) {
+        flushPaint();
+      }
+    }, 150);
 
     try {
       await streamSSE(url, payload, {
@@ -316,7 +356,7 @@ export function ChatWorkspace({
             tokCount += 1;
             if (r) fullReasoning += r;
             if (c) fullText += c;
-            paint();
+            schedulePaint();
           }
         },
         onMeta: (meta) => {
@@ -336,6 +376,8 @@ export function ChatWorkspace({
       }
     } finally {
       clearInterval(ticker);
+      if (rafId) cancelAnimationFrame(rafId);
+      if (timerId) clearTimeout(timerId);
       abortRef.current = null;
     }
 
@@ -533,6 +575,34 @@ export function ChatWorkspace({
 
   const messages = session?.messages || [];
 
+  // Keep stable ref-backed callbacks so streaming paints never re-diff historical MessageItems
+  const actionsRef = useRef({});
+  actionsRef.current = {
+    onSaveEdit: handleSaveEdit,
+    onRegenerate: handleRegenerate,
+    onRevert: handleRevert,
+    onDelete: handleDeleteLastUser,
+  };
+
+  const renderedMessages = useMemo(
+    () =>
+      messages.map((m, i) => (
+        <MessageItem
+          key={`${session?.id || "tmp"}-${i}`}
+          message={m}
+          index={i}
+          total={messages.length}
+          streaming={streaming}
+          onImageClick={setLightboxSrc}
+          onSaveEdit={(...args) => actionsRef.current.onSaveEdit(...args)}
+          onRegenerate={(...args) => actionsRef.current.onRegenerate(...args)}
+          onRevert={(...args) => actionsRef.current.onRevert(...args)}
+          onDelete={(...args) => actionsRef.current.onDelete(...args)}
+        />
+      )),
+    [messages, session?.id, streaming],
+  );
+
   return (
     <div class="app">
       <Sidebar
@@ -690,31 +760,23 @@ export function ChatWorkspace({
               </div>
             ) : (
               <>
-                {messages.map((m, i) => (
-                  <MessageItem
-                    key={`${session?.id || "tmp"}-${i}`}
-                    message={m}
-                    index={i}
-                    total={messages.length}
-                    streaming={streaming}
-                    onImageClick={setLightboxSrc}
-                    onSaveEdit={handleSaveEdit}
-                    onRegenerate={handleRegenerate}
-                    onRevert={handleRevert}
-                    onDelete={handleDeleteLastUser}
-                  />
-                ))}
+                {renderedMessages}
 
                 {streamBubble && (
                   <div class="msg" data-role="assistant">
                     <div class="msg-body">
                       {streamBubble.reasoning && (
-                        <details class="msg-reasoning" open>
-                          <summary>{streamBubble.text ? "Thought process" : "Thinking…"}</summary>
-                          <div class="msg-reasoning-text">{streamBubble.reasoning}</div>
-                        </details>
+                        <ThinkingBlock
+                          text={streamBubble.reasoning}
+                          streaming
+                          hasAnswer={Boolean(streamBubble.text)}
+                        />
                       )}
-                      <MarkdownView text={streamBubble.text} className="msg-text streaming" />
+                      <MarkdownView
+                        text={streamBubble.text}
+                        className="msg-text streaming"
+                        streaming
+                      />
                     </div>
                     <div class="msg-footer">
                       <MetricsLine

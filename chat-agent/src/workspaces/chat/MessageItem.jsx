@@ -1,6 +1,7 @@
 import { useState, useRef, useEffect } from "preact/hooks";
 import { extractPlainText, extractImages } from "../../lib/format.js";
 import { MarkdownView } from "../../components/MarkdownView.jsx";
+import { ThinkingBlock } from "../../components/ThinkingBlock.jsx";
 import { MetricsLine } from "../../components/MetricsLine.jsx";
 import { TurnCharts } from "../../components/TurnCharts.jsx";
 
@@ -120,10 +121,10 @@ export function MessageItem({
             )}
 
             {message.reasoning && (
-              <details class="msg-reasoning">
-                <summary>Thought process</summary>
-                <div class="msg-reasoning-text">{message.reasoning}</div>
-              </details>
+              <ThinkingBlock
+                text={message.reasoning}
+                thinkMs={message.timings?.think_ms}
+              />
             )}
 
             {isUser ? (

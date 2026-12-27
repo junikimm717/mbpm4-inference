@@ -1,11 +1,23 @@
+import { Component } from "preact";
 import { useMemo } from "preact/hooks";
-import { renderMarkdown } from "../lib/markdown.js";
+import { renderMarkdownBlocks } from "../lib/markdown.js";
+
+class MdBlock extends Component {
+  shouldComponentUpdate(nextProps) {
+    return nextProps.html !== this.props.html;
+  }
+
+  render({ html }) {
+    return <div class="md-block" dangerouslySetInnerHTML={{ __html: html }} />;
+  }
+}
 
 /**
- * Renders sanitized Markdown and handles Copy-button clicks on fenced code blocks.
+ * Renders sanitized Markdown incrementally by cached block (O(1) DOM work per
+ * streaming paint) and handles Copy-button clicks on fenced code blocks.
  */
-export function MarkdownView({ text, className = "" }) {
-  const html = useMemo(() => renderMarkdown(text), [text]);
+export function MarkdownView({ text, className = "", streaming = false }) {
+  const htmlBlocks = useMemo(() => renderMarkdownBlocks(text, streaming), [text, streaming]);
 
   async function handleClick(e) {
     const btn = e.target.closest?.(".code-copy");
@@ -21,10 +33,10 @@ export function MarkdownView({ text, className = "" }) {
   }
 
   return (
-    <div
-      class={`msg-md ${className}`.trim()}
-      onClick={handleClick}
-      dangerouslySetInnerHTML={{ __html: html }}
-    />
+    <div class={`msg-md ${className}`.trim()} onClick={handleClick}>
+      {htmlBlocks.map((html, i) => (
+        <MdBlock key={i} html={html} />
+      ))}
+    </div>
   );
 }

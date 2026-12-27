@@ -719,8 +719,10 @@ html, body, #app {
   line-height: 1.7;
   overflow-wrap: break-word;
 }
-.msg-md > :first-child { margin-top: 0; }
-.msg-md > :last-child { margin-bottom: 0; }
+.msg-md > :first-child,
+.msg-md > .md-block:first-child > :first-child { margin-top: 0; }
+.msg-md > :last-child,
+.msg-md > .md-block:last-child > :last-child { margin-bottom: 0; }
 .msg-md p { margin: 0 0 12px; }
 .msg-md h1, .msg-md h2, .msg-md h3, .msg-md h4, .msg-md h5, .msg-md h6 {
   font-weight: 600;
@@ -842,6 +844,14 @@ html, body, #app {
   line-height: 1.55;
   max-height: 280px;
   overflow-y: auto;
+}
+.msg-reasoning-trunc {
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--text-dim);
+  margin-bottom: 8px;
+  padding-bottom: 6px;
+  border-bottom: 1px dashed var(--border);
 }
 
 /* Images & Lightbox */
