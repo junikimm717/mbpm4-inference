@@ -42,17 +42,15 @@ export const CHART_METRICS = [
   },
   {
     key: "gear",
-    label: "gear",
+    label: "draft len",
     idx: 6,
     color: "var(--chart-gear)",
-    fmt: (v) => `G${v.toFixed(1)}`,
-    short: (v) => `G${v.toFixed(0)}`,
-    domain: [1, 7],
-    ticks: [1, 2, 3, 4, 5, 6, 7],
+    fmt: (v) => (v > 7.05 ? `SAM ${v.toFixed(1)}` : `G${v.toFixed(1)}`),
+    short: (v) => (v > 7 ? `${Math.round(v)}` : `G${v.toFixed(0)}`),
     avgFn: (t) => {
       if (!t?.draft_n || !(t.predicted_n > 0)) return null;
       const steps = Math.max(1, t.predicted_n - (t.draft_n_accepted || 0));
-      return Math.max(1, Math.min(7, t.draft_n / steps));
+      return Math.max(1, t.draft_n / steps);
     },
   },
   {
@@ -107,7 +105,18 @@ function D3MetricPlot({ series, metric, xMode, timings, height, hoverIdx, onHove
     const xMax = xExtent[1] > xMin ? xExtent[1] : xMin + 1;
 
     let yDomain;
-    if (metric.domain) {
+    let explicitTicks = metric.ticks || null;
+    const isGear = metric.key === "gear";
+    const gearHasSam = isGear && (d3.max(series, (d) => d[yIdx]) || 1) > 7.05;
+    if (isGear) {
+      if (gearHasSam) {
+        const yMax = d3.max(series, (d) => d[yIdx]) || 8;
+        yDomain = [1, Math.max(8, yMax * 1.12)];
+      } else {
+        yDomain = [1, 7];
+        explicitTicks = [1, 2, 3, 4, 5, 6, 7];
+      }
+    } else if (metric.domain) {
       yDomain = metric.domain;
     } else {
       const yMax = d3.max(series, (d) => d[yIdx]) || 1;
@@ -116,7 +125,7 @@ function D3MetricPlot({ series, metric, xMode, timings, height, hoverIdx, onHove
 
     const xScale = d3.scaleLinear().domain([xMin, xMax]).range([0, iw]);
     const yScale = d3.scaleLinear().domain(yDomain).range([ih, 0]);
-    if (!metric.domain) yScale.nice(4);
+    if (!explicitTicks && !metric.domain) yScale.nice(4);
 
     const root = d3.select(el);
     root.selectAll("*").remove();
@@ -177,7 +186,7 @@ function D3MetricPlot({ series, metric, xMode, timings, height, hoverIdx, onHove
     }
 
     // Gridlines
-    const yTicks = metric.ticks || yScale.ticks(height >= 140 ? 4 : 3);
+    const yTicks = explicitTicks || yScale.ticks(height >= 140 ? 4 : 3);
     g.append("g")
       .attr("class", "d3-grid")
       .selectAll("line")
@@ -212,6 +221,24 @@ function D3MetricPlot({ series, metric, xMode, timings, height, hoverIdx, onHove
       .attr("stroke-linejoin", "round")
       .attr("stroke-linecap", "round")
       .attr("d", lineGen);
+
+    // MTP max-gear (G7) ceiling reference when SAM bursts push draft length > 7
+    if (gearHasSam && yScale.domain()[1] >= 7) {
+      const g7y = yScale(7);
+      g.append("line")
+        .attr("class", "d3-avg-line")
+        .attr("x1", 0)
+        .attr("x2", iw)
+        .attr("y1", g7y)
+        .attr("y2", g7y)
+        .attr("stroke", "var(--text-dim)");
+      g.append("text")
+        .attr("class", "d3-avg-lbl")
+        .attr("x", 3)
+        .attr("y", g7y > 13 ? g7y - 3 : g7y + 10)
+        .attr("fill", "var(--text-dim)")
+        .text("MTP max (G7) · above = SAM");
+    }
 
     // Dashed turn-average reference line
     const avgVal = metric.avgFn ? metric.avgFn(timings) : null;
@@ -377,7 +404,9 @@ export function TurnCharts({ timings, activeMetric, onSelectMetric, onClose }) {
             <span style={{ color: "var(--chart-tps)" }}><b>{pt[2].toFixed(1)}</b> tok/s</span>
             <span style={{ color: "var(--chart-steps)" }}><b>{pt[3].toFixed(1)}</b> st/s</span>
             <span style={{ color: "var(--chart-spec)" }}><b>{pt[4].toFixed(0)}%</b> spec</span>
-            <span style={{ color: "var(--chart-gear)" }}><b>G{pt[6].toFixed(1)}</b></span>
+            <span style={{ color: "var(--chart-gear)" }}>
+              <b>{pt[6] > 7.05 ? `SAM ${pt[6].toFixed(1)}` : `G${pt[6].toFixed(1)}`}</b>
+            </span>
             <span style={{ color: "var(--chart-tst)" }}><b>{pt[5].toFixed(2)}</b> t/st</span>
           </>
         ) : singleM ? (

@@ -16,7 +16,7 @@ export function GearMeter({ gear, avgLen = null, title = null }) {
           <i key={n} class={`gb b${n} ${isSam || n <= g ? "on" : ""}`} />
         ))}
       </span>
-      <b class="gear-lbl">{isSam ? "SAM" : `G${g}`}</b>
+      <b class="gear-lbl">{isSam ? `SAM ${gear}` : `G${g}`}</b>
     </span>
   );
 }

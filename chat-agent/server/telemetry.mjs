@@ -50,8 +50,8 @@ export function createTurnTracker() {
       : (dn > 0 ? +(100 * da / dn).toFixed(1) : 0);
     const ptTst = effSteps > 0 ? +(effTok / effSteps).toFixed(2) : 0;
     const ptGear = effSteps > 0 && effDraftN > 0
-      ? +Math.max(1, Math.min(7, effDraftN / effSteps)).toFixed(2)
-      : Math.max(1, Math.min(7, curGear || 1));
+      ? +Math.max(1, effDraftN / effSteps).toFixed(2)
+      : Math.max(1, curGear || 1);
 
     rawSeries.push([
       +(ms / 1000).toFixed(2),
