@@ -14,7 +14,7 @@ for r in $(seq 1 "$R"); do for spec in "$@"; do
     -ngl 999 -fa on -ctk f16 -ctv f16 -b 2048 -ub 1024 --lazy-mode on \
     -md "$MTP_PATH" --spec-type draft-mtp,ngram-sam --spec-draft-n-max 7 --spec-draft-p-min 0.0 \
     --spec-draft-sampling probabilistic --spec-ngram-sam-n-match 16 --spec-ngram-sam-n-min 48 --spec-ngram-sam-n-max 64 \
-    --cache-ram 4096 --jinja --reasoning-format deepseek --temp 1.0 --top-p 0.95 --top-k 20 --min-p 0.0 \
+    --cache-ram 512 --jinja --reasoning-format deepseek --temp 1.0 --top-p 0.95 --top-k 20 --min-p 0.0 \
     > "$O/$tag.server.log" 2>&1 &
   pid=$!
   for _ in $(seq 1 180); do curl -sf localhost:8095/health >/dev/null && break; sleep 1; done

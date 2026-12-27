@@ -34,11 +34,11 @@ export function createChatProxy({ resolveUpstream, defaultModel, saveSession }) 
     const payload = {
       model: opts?.model || defaultModel,
       messages,
-      max_tokens: opts?.maxTokens || 4096,
       stream: true,
       timings_per_token: true,
       ...opts?.extra,
     };
+    if (opts?.maxTokens !== undefined) payload.max_tokens = opts.maxTokens;
     if (opts?.temperature !== undefined) payload.temperature = opts.temperature;
     if (opts?.topP !== undefined) payload.top_p = opts.topP;
     if (opts?.topK !== undefined) payload.top_k = opts.topK;

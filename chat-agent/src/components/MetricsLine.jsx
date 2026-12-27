@@ -105,7 +105,11 @@ export function MetricsLine({
   const spec = specStats(timings);
   const hw = timings.hw_delta || null;
   const hwFlags = [];
-  if (hw?.llama_disk_read_mb >= 25) hwFlags.push(`SSD +${Math.round(hw.llama_disk_read_mb)}M`);
+  const totalToks = Math.max(1, (timings.prompt_n || 0) + (timings.predicted_n || 0));
+  const ssdKbTok = hw?.llama_disk_read_mb ? (hw.llama_disk_read_mb * 1024) / totalToks : 0;
+  if (hw?.llama_disk_read_mb >= 40 && (ssdKbTok > 380 || (totalToks < 200 && hw.llama_disk_read_mb >= 80))) {
+    hwFlags.push(`SSD +${Math.round(hw.llama_disk_read_mb)}M`);
+  }
   if (hw?.thermal_max && hw.thermal_max !== "nominal") hwFlags.push(`therm:${hw.thermal_max}`);
   if (hw?.pressure_max && hw.pressure_max !== "normal") hwFlags.push(`mem:${hw.pressure_max}`);
   const hasCharts = Boolean(onToggleChart && Array.isArray(timings.series) && timings.series.length >= 3);
@@ -171,6 +175,11 @@ export function MetricsLine({
         </button>
       )}
       {finishReason === "aborted" && <span class="meta-item"><span class="meta-val">stopped</span></span>}
+      {finishReason === "length" && (
+        <span class="meta-item" title="Generation stopped at max_tokens or context limit">
+          <span class="meta-warn">truncated</span>
+        </span>
+      )}
     </div>
   );
 }

@@ -516,12 +516,16 @@ def _diagnose_turn(t: Dict[str, Any], hw_win: List[Dict[str, Any]]) -> Tuple[Lis
     meta["pressure"] = pressure_max
     meta["gpu_peak"] = gpu_peak
 
-    # 1. Cold mmap / SSD page-in diagnosis
+    # 1. Cold mmap / abnormal SSD page-in diagnosis
+    # Note: Qwen4's 11.5 GB lazy-mmap PLE table normally streams ~150-260 KB/tok overlapped
+    # via 0033/0036/0041 async prefetch; flag only abnormal eviction/thrashing spikes.
     prompt_n = t.get("prompt_n") or 0
     prompt_ms = t.get("prompt_ms") or 0
     ttft_ms = t.get("ttft_ms") or 0
-    if (ssd_mb is not None and ssd_mb >= 25.0) or (llama_pi is not None and llama_pi >= 1000):
-        tags.append(f"SSD_PAGEIN({ssd_mb:.0f}MB)" if ssd_mb is not None else f"SSD_PAGEIN({llama_pi}pg)")
+    total_toks = max(1, prompt_n + (t.get("predicted_n") or 0))
+    ssd_kb_tok = (ssd_mb * 1024.0 / total_toks) if ssd_mb is not None else None
+    if ssd_mb is not None and ((ssd_kb_tok > 380.0 and ssd_mb >= 40.0) or (total_toks < 200 and ssd_mb >= 80.0)):
+        tags.append(f"SSD_EVICT({ssd_mb:.0f}MB,{ssd_kb_tok:.0f}K/t)")
     elif prompt_n > 0 and prompt_ms > 0 and (prompt_ms / prompt_n) > 25.0 and prompt_ms > 800:
         tags.append(f"COLD_PREFILL({prompt_ms/1000:.1f}s/{prompt_n}t)")
     elif ttft_ms and ttft_ms > 1200 and prompt_n < 100:
