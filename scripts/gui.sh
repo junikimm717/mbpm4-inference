@@ -28,12 +28,11 @@ if command -v lsof &>/dev/null && lsof -i ":$PORT" -sTCP:LISTEN &>/dev/null; the
   exit 0
 fi
 
-if [[ ! -d "$ROOT/chat-agent/node_modules" ]]; then
-  echo "Installing chat-agent dependencies..."
-  npm --prefix "$ROOT/chat-agent" install
-fi
-
-if [[ ! -f "$ROOT/chat-agent/dist/index.html" ]] || [[ -n "$(find "$ROOT/chat-agent/src" -type f -newer "$ROOT/chat-agent/dist/index.html" 2>/dev/null)" ]]; then
+if [[ ! -f "$ROOT/chat-agent/dist/index.html" ]] || [[ -d "$ROOT/chat-agent/src" && -n "$(find "$ROOT/chat-agent/src" -type f -newer "$ROOT/chat-agent/dist/index.html" 2>/dev/null)" ]]; then
+  if [[ ! -d "$ROOT/chat-agent/node_modules" ]]; then
+    echo "Installing chat-agent dependencies..."
+    npm --prefix "$ROOT/chat-agent" install
+  fi
   echo "Building chat-agent frontend..."
   npm --prefix "$ROOT/chat-agent" run build
 fi

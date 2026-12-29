@@ -21,6 +21,7 @@ tools/mtp-distill/.venv/
 tools/mtp-distill/teacher_extract
 chat-agent/node_modules/
 chat-agent/dist/
+dist/
 chat-agent/sessions/
 chat-agent/turns.jsonl*
 tools/telemetry.jsonl*

@@ -1,0 +1,25 @@
+# Never bake model weights, local sessions, logs, or build artifacts into the image
+models/
+*.gguf
+*.tar.gz
+*.tgz
+*.dmg
+*.jsonl.gz
+vendor/
+bench/
+dist/
+pi-agent/
+tools/asm-out/
+tools/third_party/
+tools/mtp-distill/
+tools/telemetry.jsonl*
+tools/telemetry-latest.json
+chat-agent/node_modules/
+chat-agent/dist/
+chat-agent/sessions/
+chat-agent/turns.jsonl*
+.git/
+.DS_Store
+**/__pycache__/
+*.pyc
+*.log
