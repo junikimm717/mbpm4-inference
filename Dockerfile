@@ -66,6 +66,7 @@ COPY chat-agent/package.json chat-agent/package-lock.json ./
 RUN npm ci --no-audit --no-fund
 COPY chat-agent/index.html chat-agent/vite.config.js ./
 COPY chat-agent/public ./public
+COPY chat-agent/server ./server
 COPY chat-agent/src ./src
 RUN npm run build
 
