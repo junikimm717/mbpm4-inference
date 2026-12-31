@@ -131,7 +131,7 @@ jobs:
   # ── 2. Native macOS Apple Silicon (arm64) Metal bundle (.tar.gz + .dmg) ────
   macos-metal:
     name: macOS arm64 Metal Bundle
-    runs-on: macos-14
+    runs-on: macos-latest
     permissions:
       contents: read
     steps:
